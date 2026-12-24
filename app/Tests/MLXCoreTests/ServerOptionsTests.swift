@@ -1228,4 +1228,58 @@ extension ServerOptionsTests {
         XCTAssertFalse(field.explainer.isEmpty)
         XCTAssertTrue(field.needsRestart)
     }
+
+    /// Bar: Valkey flags omit when off or malformed, strip inline passwords from argv into env, and round-trip.
+    func testValkeyFlagsSanitizeCredentialsValidateNamespaceAndRoundTrip() throws {
+        var opts = ServerOptions()
+        opts.prefixCacheValkey = "10.0.6.10:6379"
+        opts.prefixCacheValkeyNamespace = "studio:prod"
+        let offArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertFalse(offArgs.contains("--prefix-cache-valkey"))
+        XCTAssertFalse(offArgs.contains("--prefix-cache-valkey-namespace"))
+        XCTAssertTrue(ServerOptions().serverLaunchEquals(opts))
+
+        opts.enablePrefixCacheValkey = true
+        let onArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertTrue(contains(onArgs, flag: "--prefix-cache-valkey", value: "10.0.6.10:6379"))
+        XCTAssertTrue(contains(onArgs, flag: "--prefix-cache-valkey-namespace", value: "studio:prod"))
+        XCTAssertFalse(ServerOptions().serverLaunchEquals(opts))
+
+        // Default namespace omits --prefix-cache-valkey-namespace; inline passwords leave argv for env.
+        opts.prefixCacheValkey = "valkey://alice:s3cr3t@10.0.6.10:6379/2?ttl=3600"
+        opts.prefixCacheValkeyNamespace = "mlx-serve"
+        let authArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertTrue(contains(authArgs, flag: "--prefix-cache-valkey", value: "valkey://alice@10.0.6.10:6379/2?ttl=3600"))
+        XCTAssertFalse(authArgs.joined(separator: " ").contains("s3cr3t"))
+        XCTAssertFalse(authArgs.contains("--prefix-cache-valkey-namespace"))
+        XCTAssertEqual(opts.effectiveValkeyLaunch?.password, "s3cr3t")
+
+        opts.prefixCacheValkey = "redis://:onlypw@10.0.6.10:6379"
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB),
+                               flag: "--prefix-cache-valkey", value: "redis://10.0.6.10:6379"))
+        XCTAssertEqual(opts.effectiveValkeyLaunch?.password, "onlypw")
+
+        // Malformed inputs never emit an arg that main.zig exits(1) on.
+        for bad in ["", "off", "0", "rediss://10.0.6.10:6379", ":6379", "10.0.6.10:70000", "10.0.6.10 6379"] {
+            opts.prefixCacheValkey = bad
+            XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--prefix-cache-valkey"), bad)
+        }
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacy.enablePrefixCacheValkey)
+        XCTAssertEqual(legacy.prefixCacheValkey, "")
+        XCTAssertEqual(legacy.prefixCacheValkeyNamespace, "")
+
+        opts.prefixCacheValkey = "10.0.6.10:6379"
+        opts.prefixCacheValkeyNamespace = "cluster_a"
+        let back = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(opts))
+        XCTAssertEqual(back, opts)
+
+        for key in ["enablePrefixCacheValkey", "prefixCacheValkey", "prefixCacheValkeyNamespace"] {
+            let field = try XCTUnwrap(ServerOptions.serverFlagFields[key], key)
+            XCTAssertFalse(field.title.isEmpty)
+            XCTAssertFalse(field.explainer.isEmpty)
+            XCTAssertTrue(field.needsRestart)
+        }
+    }
 }

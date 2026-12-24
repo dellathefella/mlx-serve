@@ -2749,6 +2749,39 @@ private struct PerformanceSectionContent: View {
                     .frame(width: 110)
             }
         }
+        if let m = meta["enablePrefixCacheValkey"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveValkeyLaunch)
+            ) {
+                Toggle("", isOn: opts.enablePrefixCacheValkey)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
+            }
+        }
+        if let m = meta["prefixCacheValkey"], appState.serverOptions.enablePrefixCacheValkey {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveValkeyLaunch)
+            ) {
+                TextField("", text: opts.prefixCacheValkey, prompt: Text("127.0.0.1:6379"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 210)
+            }
+        }
+        if let m = meta["prefixCacheValkeyNamespace"], appState.serverOptions.enablePrefixCacheValkey {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveValkeyLaunch)
+            ) {
+                TextField("", text: opts.prefixCacheValkeyNamespace, prompt: Text("mlx-serve"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 150)
+            }
+        }
     }
 }
 

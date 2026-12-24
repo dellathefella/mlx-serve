@@ -150,6 +150,7 @@ const PropsSettings = struct {
     prefix_cache_mem_bytes: u64,
     prefix_cache_disk_bytes: u64,
     prefix_cache_ram_enabled: bool = true,
+    prefix_cache_valkey_enabled: bool = false,
     /// `--prefill-decode-share`: decode's target wall-time fraction during another slot's prefill.
     prefill_decode_share: f32 = 0,
     /// `--ctx-size` (0 = unlimited / auto).
@@ -247,6 +248,7 @@ pub fn noModelPropsSettings(gen: generation_settings.Profile) PropsSettings {
         .prefix_cache_mem_bytes = resolvedPrefixCacheMem(),
         .prefix_cache_disk_bytes = launch.prefix_cache_disk_bytes,
         .prefix_cache_ram_enabled = launch.prefix_cache_capacity > 0 and launch.prefix_cache_ram_enabled,
+        .prefix_cache_valkey_enabled = launch.prefix_cache_capacity > 0 and launch.prefix_cache_ram_enabled and launch.prefix_cache_valkey.len > 0,
         .prefill_decode_share = es.prefill_decode_share,
         .ctx_size = cfg.max_context_size,
         .request_timeout_sec = cfg.request_timeout_sec,
@@ -312,7 +314,7 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         try fmtOptU32(&tk_buf, st.sampling_defaults.top_k),
         st.sampling_defaults.max_tokens,
     });
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"valkey_enabled\":{}}}}}", .{
         build_options.version,     st.engine,
         st.kv_quant,               @tagName(st.kv_attn_mode),
         st.decode_attn_quant,      st.prefill_chunk,
@@ -322,7 +324,7 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         st.prefill_decode_share,   st.ctx_size,
         st.request_timeout_sec,    samp_json,
         st.prefix_cache_ram_enabled, st.prefix_cache_mem_bytes,
-        st.prefix_cache_disk_bytes,
+        st.prefix_cache_disk_bytes, st.prefix_cache_valkey_enabled,
     });
 }
 
@@ -868,6 +870,7 @@ test "settingsPropsJson emits launch ctx_size, request_timeout_sec, and sampling
         .max_concurrent = 4,
         .prefix_cache_mem_bytes = 1024,
         .prefix_cache_disk_bytes = 0,
+        .prefix_cache_valkey_enabled = true,
         .ctx_size = 32768,
         .request_timeout_sec = 600,
         .sampling_defaults = .{
@@ -891,6 +894,7 @@ test "settingsPropsJson emits launch ctx_size, request_timeout_sec, and sampling
     try testing.expectEqualStrings("none", st.get("engine").?.string);
     try testing.expectEqual(@as(i64, 32768), st.get("ctx_size").?.integer);
     try testing.expectEqual(@as(i64, 600), st.get("request_timeout_sec").?.integer);
+    try testing.expectEqual(true, st.get("prefix_cache").?.object.get("valkey_enabled").?.bool);
     const sd = (st.get("sampling_defaults") orelse return error.MissingSamplingDefaults).object;
     try testing.expectApproxEqAbs(@as(f64, 0.7), sd.get("temperature").?.float, 1e-4);
     try testing.expect(sd.get("thinking_temperature").? == .null);
