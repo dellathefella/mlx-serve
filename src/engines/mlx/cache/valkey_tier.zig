@@ -25,15 +25,25 @@ const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
 
 pub const MIN_REMOTE_TOKENS: usize = 256;
+pub const CHUNK_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHUNKS: usize = 32;
 const MAX_HKEYS_ITEMS: usize = 4096;
 const MAX_HKEYS_BYTES: usize = 256 * 1024;
 const MAX_QUEUED_JOBS: usize = 8;
-const MAX_QUEUED_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const MIN_EXPORT_HEADROOM_BYTES: usize = 4096;
 const META_DEADLINE_MS: i64 = 1_000;
 const BLOB_DEADLINE_MS: i64 = 8_000;
 const STORE_DEADLINE_MS: i64 = 15_000;
 const COOLDOWN_MS: i64 = 5_000;
+
+pub fn minExportDelta(n: usize) usize {
+    return @max(MIN_REMOTE_TOKENS, n / 32);
+}
+
+fn chunkDeadlineMs(base_ms: i64, bytes: usize) i64 {
+    return base_ms + @as(i64, @intCast(bytes / (32 * 1024)));
+}
 
 pub const Namespace = struct {
     hi: u64,
@@ -86,9 +96,15 @@ pub fn formatBlobKey(buf: []u8, key_ns: []const u8, ns: Namespace, n: usize, has
     return std.fmt.bufPrint(buf, "{s}:kv:v1:blob:{x:0>16}{x:0>16}:{d}:{x:0>16}", .{ key_ns, ns.hi, ns.lo, n, hash });
 }
 
+pub fn formatChunkKey(buf: []u8, key_ns: []const u8, ns: Namespace, n: usize, hash: u64, chunk_idx: usize) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}:kv:v1:blob:{x:0>16}{x:0>16}:{d}:{x:0>16}:{d}", .{ key_ns, ns.hi, ns.lo, n, hash, chunk_idx });
+}
+
 pub const Candidate = struct {
     n: usize,
     hash: u64,
+    chunks: usize = 1,
+    total_bytes: usize = 0,
 };
 
 pub fn parseIndexField(field: []const u8) ?Candidate {
@@ -99,16 +115,30 @@ pub fn parseIndexField(field: []const u8) ?Candidate {
     return .{ .n = n, .hash = hash };
 }
 
-pub fn rankCandidates(
+pub fn parseIndexValue(val: []const u8) ?struct { chunks: usize, total_bytes: usize } {
+    if (std.mem.eql(u8, val, "1")) return .{ .chunks = 1, .total_bytes = 0 };
+    const colon = std.mem.indexOfScalar(u8, val, ':') orelse return null;
+    if (colon == 0 or colon + 1 >= val.len) return null;
+    const chunks = std.fmt.parseInt(usize, val[0..colon], 10) catch return null;
+    const total_bytes = std.fmt.parseInt(usize, val[colon + 1 ..], 10) catch return null;
+    if (chunks < 2 or chunks > MAX_CHUNKS or total_bytes == 0 or total_bytes > MAX_QUEUED_BYTES) return null;
+    return .{ .chunks = chunks, .total_bytes = total_bytes };
+}
+
+pub fn rankIndexPairs(
     allocator: std.mem.Allocator,
-    fields: []const []const u8,
+    pairs: []const []const u8,
     max_prefix: usize,
     local_best: usize,
 ) ![]Candidate {
     var list: std.ArrayList(Candidate) = .empty;
     errdefer list.deinit(allocator);
-    for (fields) |f| {
-        const c = parseIndexField(f) orelse continue;
+    var i: usize = 0;
+    while (i + 1 < pairs.len) : (i += 2) {
+        var c = parseIndexField(pairs[i]) orelse continue;
+        const meta = parseIndexValue(pairs[i + 1]) orelse continue;
+        c.chunks = meta.chunks;
+        c.total_bytes = meta.total_bytes;
         if (c.n >= MIN_REMOTE_TOKENS and c.n <= max_prefix and c.n > local_best) {
             try list.append(allocator, c);
         }
@@ -491,6 +521,7 @@ pub const ValkeyTier = struct {
     key_namespace: []const u8,
     env_password: ?[]const u8 = null,
     endpoint: valkey_url.Endpoint,
+    chunk_bytes: usize = CHUNK_BYTES,
     metrics: ?*Metrics = null,
     cooldown_until_ms: std.atomic.Value(i64) = .init(0),
     staged_bytes: std.atomic.Value(u64) = .init(0),
@@ -610,13 +641,48 @@ pub const ValkeyTier = struct {
                 e.ns.lo == ns.lo and
                 e.n > 0 and
                 e.n <= ids.len and
-                ids.len - e.n < MIN_REMOTE_TOKENS and
+                ids.len - e.n < minExportDelta(e.n) and
                 e.hash == prefixHash(ids[0..e.n]))
             {
                 return true;
             }
         }
         return false;
+    }
+
+    fn fetchChunked(
+        self: *ValkeyTier,
+        conn: *RespConn,
+        allocator: std.mem.Allocator,
+        ns: Namespace,
+        c: Candidate,
+    ) !?[]u8 {
+        var cmd_buf: [512]u8 = undefined;
+        var chunk_key_buf: [280]u8 = undefined;
+        const out = try allocator.alloc(u8, c.total_bytes);
+        errdefer allocator.free(out);
+        var off: usize = 0;
+        for (0..c.chunks) |ci| {
+            const chunk_key = try formatChunkKey(&chunk_key_buf, self.key_namespace, ns, c.n, c.hash, ci);
+            const chunk_dl = crt.monotonicMs() + chunkDeadlineMs(BLOB_DEADLINE_MS, self.chunk_bytes);
+            try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "GET", chunk_key }), chunk_dl);
+            const part = (try conn.readBulkAlloc(allocator, self.chunk_bytes, chunk_dl)) orelse {
+                allocator.free(out);
+                return null;
+            };
+            defer allocator.free(part);
+            if (off + part.len > out.len) {
+                allocator.free(out);
+                return null;
+            }
+            @memcpy(out[off .. off + part.len], part);
+            off += part.len;
+        }
+        if (off != out.len) {
+            allocator.free(out);
+            return null;
+        }
+        return out;
     }
 
     fn fetchFromConn(
@@ -632,23 +698,27 @@ pub const ValkeyTier = struct {
         var cmd_buf: [512]u8 = undefined;
         const meta_dl = crt.monotonicMs() + META_DEADLINE_MS;
         const idx_key = try formatIndexKey(&key_buf, self.key_namespace, ns, anchor);
-        try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HKEYS", idx_key }), meta_dl);
-        const fields = try conn.readBulkArrayAlloc(allocator, MAX_HKEYS_ITEMS, MAX_HKEYS_BYTES, meta_dl);
+        try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HGETALL", idx_key }), meta_dl);
+        const pairs = try conn.readBulkArrayAlloc(allocator, MAX_HKEYS_ITEMS * 2, MAX_HKEYS_BYTES * 2, meta_dl);
         defer {
-            for (fields) |f| allocator.free(f);
-            allocator.free(fields);
+            for (pairs) |p| allocator.free(p);
+            allocator.free(pairs);
         }
-        if (fields.len == 0) return null;
+        if (pairs.len < 2) return null;
 
-        const candidates = try rankCandidates(allocator, fields, prompt_ids.len, local_best);
+        const candidates = try rankIndexPairs(allocator, pairs, prompt_ids.len, local_best);
         defer allocator.free(candidates);
         for (candidates) |c| {
             if (prefixHash(prompt_ids[0..c.n]) != c.hash) continue;
-            const blob_dl = crt.monotonicMs() + BLOB_DEADLINE_MS;
-            var blob_key_buf: [256]u8 = undefined;
-            const blob_key = try formatBlobKey(&blob_key_buf, self.key_namespace, ns, c.n, c.hash);
-            try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "GET", blob_key }), blob_dl);
-            if (try conn.readBulkAlloc(allocator, MAX_QUEUED_BYTES, blob_dl)) |blob| {
+            if (c.chunks == 1) {
+                const blob_dl = crt.monotonicMs() + chunkDeadlineMs(BLOB_DEADLINE_MS, self.chunk_bytes);
+                var blob_key_buf: [256]u8 = undefined;
+                const blob_key = try formatBlobKey(&blob_key_buf, self.key_namespace, ns, c.n, c.hash);
+                try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "GET", blob_key }), blob_dl);
+                if (try conn.readBulkAlloc(allocator, MAX_QUEUED_BYTES, blob_dl)) |blob| {
+                    return .{ .n = c.n, .hash = c.hash, .bytes = blob };
+                }
+            } else if (try self.fetchChunked(conn, allocator, ns, c)) |blob| {
                 return .{ .n = c.n, .hash = c.hash, .bytes = blob };
             }
             var field_buf: [64]u8 = undefined;
@@ -749,7 +819,7 @@ pub const ValkeyTier = struct {
             self.exportSlice(sch, slot, ns, committed_ids);
         } else {
             self.exportSlice(sch, slot, ns, slot.full_prompt);
-            if (committed_ids.len - slot.full_prompt.len >= MIN_REMOTE_TOKENS) {
+            if (committed_ids.len - slot.full_prompt.len >= minExportDelta(slot.full_prompt.len)) {
                 self.exportSlice(sch, slot, ns, committed_ids);
             }
         }
@@ -849,31 +919,18 @@ pub const ValkeyTier = struct {
         }
     }
 
-    fn storeJob(self: *ValkeyTier, conn: *RespConn, job: ExportJob) !void {
-        if (self.inCooldown()) return error.InCooldown;
-        const t0 = crt.monotonicMs();
-        const deadline = t0 + STORE_DEADLINE_MS;
-        if (!conn.isOpen()) {
-            conn.* = try dialEndpoint(self.endpoint, self.env_password, t0 + META_DEADLINE_MS);
-        }
-
-        var idx_buf: [256]u8 = undefined;
-        var field_buf: [64]u8 = undefined;
-        var blob_buf: [256]u8 = undefined;
+    fn writeSetKey(self: *ValkeyTier, conn: *RespConn, key: []const u8, payload: []const u8) !void {
         var cmd_buf: [640]u8 = undefined;
         var ttl_buf: [16]u8 = undefined;
-
-        const idx_key = try formatIndexKey(&idx_buf, self.key_namespace, job.ns, job.anchor);
-        const field = try formatIndexField(&field_buf, job.n, job.hash);
-        const blob_key = try formatBlobKey(&blob_buf, self.key_namespace, job.ns, job.n, job.hash);
+        const deadline = crt.monotonicMs() + chunkDeadlineMs(STORE_DEADLINE_MS, payload.len);
         const argc: usize = if (self.endpoint.ttl_secs > 0) 5 else 3;
         const set_hdr = try std.fmt.bufPrint(
             &cmd_buf,
             "*{d}\r\n$3\r\nSET\r\n${d}\r\n{s}\r\n${d}\r\n",
-            .{ argc, blob_key.len, blob_key, job.bytes.len },
+            .{ argc, key.len, key, payload.len },
         );
         try conn.writeAll(set_hdr, deadline);
-        try conn.writeAll(job.bytes, deadline);
+        try conn.writeAll(payload, deadline);
         if (self.endpoint.ttl_secs > 0) {
             const ttl_str = try std.fmt.bufPrint(&ttl_buf, "{d}", .{self.endpoint.ttl_secs});
             const ex_tail = try std.fmt.bufPrint(&cmd_buf, "\r\n$2\r\nEX\r\n${d}\r\n{s}\r\n", .{ ttl_str.len, ttl_str });
@@ -882,13 +939,47 @@ pub const ValkeyTier = struct {
             try conn.writeAll("\r\n", deadline);
         }
         try conn.expectSimpleOk(deadline);
+    }
 
-        try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HSET", idx_key, field, "1" }), deadline);
-        _ = try conn.readInteger(deadline);
+    fn storeJob(self: *ValkeyTier, conn: *RespConn, job: ExportJob) !void {
+        if (self.inCooldown()) return error.InCooldown;
+        const t0 = crt.monotonicMs();
+        if (!conn.isOpen()) {
+            conn.* = try dialEndpoint(self.endpoint, self.env_password, t0 + META_DEADLINE_MS);
+        }
+
+        var idx_buf: [256]u8 = undefined;
+        var field_buf: [64]u8 = undefined;
+        var val_buf: [64]u8 = undefined;
+        var blob_buf: [280]u8 = undefined;
+        var cmd_buf: [640]u8 = undefined;
+        var ttl_buf: [16]u8 = undefined;
+
+        const idx_key = try formatIndexKey(&idx_buf, self.key_namespace, job.ns, job.anchor);
+        const field = try formatIndexField(&field_buf, job.n, job.hash);
+        const idx_val: []const u8 = if (job.bytes.len <= self.chunk_bytes) blk: {
+            const blob_key = try formatBlobKey(&blob_buf, self.key_namespace, job.ns, job.n, job.hash);
+            try self.writeSetKey(conn, blob_key, job.bytes);
+            break :blk "1";
+        } else blk: {
+            const n_chunks = (job.bytes.len + self.chunk_bytes - 1) / self.chunk_bytes;
+            if (n_chunks > MAX_CHUNKS) return error.RespTooLarge;
+            for (0..n_chunks) |ci| {
+                const start = ci * self.chunk_bytes;
+                const end = @min(start + self.chunk_bytes, job.bytes.len);
+                const chunk_key = try formatChunkKey(&blob_buf, self.key_namespace, job.ns, job.n, job.hash, ci);
+                try self.writeSetKey(conn, chunk_key, job.bytes[start..end]);
+            }
+            break :blk try std.fmt.bufPrint(&val_buf, "{d}:{d}", .{ n_chunks, job.bytes.len });
+        };
+
+        const meta_dl = crt.monotonicMs() + META_DEADLINE_MS;
+        try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HSET", idx_key, field, idx_val }), meta_dl);
+        _ = try conn.readInteger(meta_dl);
         if (self.endpoint.ttl_secs > 0) {
             const ttl_str = try std.fmt.bufPrint(&ttl_buf, "{d}", .{self.endpoint.ttl_secs});
-            try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "EXPIRE", idx_key, ttl_str }), deadline);
-            _ = try conn.readInteger(deadline);
+            try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "EXPIRE", idx_key, ttl_str }), meta_dl);
+            _ = try conn.readInteger(meta_dl);
         }
         if (self.metrics) |m| {
             m.valkey_cache_stores_total.inc();
@@ -910,14 +1001,19 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
     var f_a: [64]u8 = undefined;
     var f_b: [64]u8 = undefined;
     var f_c: [64]u8 = undefined;
-    const ranked = try rankCandidates(
+    const ranked = try rankIndexPairs(
         std.testing.allocator,
         &.{
             try formatIndexField(&f_a, 512, 0xaa),
+            "1",
             "bad",
+            "1",
             "128:0000000000000001",
+            "1",
             try formatIndexField(&f_b, 4096, 0xbb),
+            "3:768",
             try formatIndexField(&f_c, 8192, 0xcc),
+            "1",
         },
         6000,
         300,
@@ -925,7 +1021,12 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
     defer std.testing.allocator.free(ranked);
     try std.testing.expectEqual(@as(usize, 2), ranked.len);
     try std.testing.expectEqual(@as(usize, 4096), ranked[0].n);
+    try std.testing.expectEqual(@as(usize, 3), ranked[0].chunks);
+    try std.testing.expectEqual(@as(usize, 768), ranked[0].total_bytes);
     try std.testing.expectEqual(@as(usize, 512), ranked[1].n);
+    try std.testing.expectEqual(@as(usize, 1), ranked[1].chunks);
+    try std.testing.expectEqual(@as(usize, 256), minExportDelta(4096));
+    try std.testing.expectEqual(@as(usize, 31250), minExportDelta(1_000_000));
 
     var ids: [512]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i + 1);
@@ -1001,18 +1102,69 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
     }
 
     var fbuf: [64]u8 = undefined;
-    var rbuf: [256]u8 = undefined;
+    var rbuf: [512]u8 = undefined;
     const fld = try formatIndexField(&fbuf, ids.len, prefixHash(&ids));
     try server.writeAll(
-        try std.fmt.bufPrint(&rbuf, "*1\r\n${d}\r\n{s}\r\n$11\r\nMSVPFC-wire\r\n", .{ fld.len, fld }),
+        try std.fmt.bufPrint(&rbuf, "*2\r\n${d}\r\n{s}\r\n$1\r\n1\r\n$11\r\nMSVPFC-wire\r\n", .{ fld.len, fld }),
         dl,
     );
     const hit = (try tier.fetchFromConn(&client, std.testing.allocator, ns, anchorHash(&ids), &ids, 0)).?;
     defer std.testing.allocator.free(hit.bytes);
     try std.testing.expectEqualStrings("MSVPFC-wire", hit.bytes);
+    for (0..2) |_| {
+        const cmd = try server.readBulkArrayAlloc(std.testing.allocator, 8, 4096, dl);
+        for (cmd) |a| std.testing.allocator.free(a);
+        std.testing.allocator.free(cmd);
+    }
 
     try server.writeAll(
-        try std.fmt.bufPrint(&rbuf, "*1\r\n${d}\r\n{s}\r\n$-1\r\n:1\r\n", .{ fld.len, fld }),
+        try std.fmt.bufPrint(&rbuf, "*2\r\n${d}\r\n{s}\r\n$1\r\n1\r\n$-1\r\n:1\r\n", .{ fld.len, fld }),
+        dl,
+    );
+    try std.testing.expect((try tier.fetchFromConn(&client, std.testing.allocator, ns, anchorHash(&ids), &ids, 0)) == null);
+    for (0..3) |_| {
+        const cmd = try server.readBulkArrayAlloc(std.testing.allocator, 8, 4096, dl);
+        for (cmd) |a| std.testing.allocator.free(a);
+        std.testing.allocator.free(cmd);
+    }
+
+    // Multi-chunk store + restore + missing middle chunk cleanup.
+    tier.chunk_bytes = 4;
+    try server.writeAll("+OK\r\n+OK\r\n+OK\r\n:1\r\n:1\r\n", dl);
+    try tier.storeJob(&client, .{
+        .ns = ns,
+        .anchor = anchorHash(&ids),
+        .n = ids.len,
+        .hash = prefixHash(&ids),
+        .bytes = @constCast("MSVPFC-wire"),
+    });
+    for (0..5) |_| {
+        const cmd = try server.readBulkArrayAlloc(std.testing.allocator, 8, 4096, dl);
+        for (cmd) |a| std.testing.allocator.free(a);
+        std.testing.allocator.free(cmd);
+    }
+    try server.writeAll(
+        try std.fmt.bufPrint(
+            &rbuf,
+            "*2\r\n${d}\r\n{s}\r\n$4\r\n3:11\r\n$4\r\nMSVP\r\n$4\r\nFC-w\r\n$3\r\nire\r\n",
+            .{ fld.len, fld },
+        ),
+        dl,
+    );
+    const chunked_hit = (try tier.fetchFromConn(&client, std.testing.allocator, ns, anchorHash(&ids), &ids, 0)).?;
+    defer std.testing.allocator.free(chunked_hit.bytes);
+    try std.testing.expectEqualStrings("MSVPFC-wire", chunked_hit.bytes);
+    for (0..4) |_| {
+        const cmd = try server.readBulkArrayAlloc(std.testing.allocator, 8, 4096, dl);
+        for (cmd) |a| std.testing.allocator.free(a);
+        std.testing.allocator.free(cmd);
+    }
+    try server.writeAll(
+        try std.fmt.bufPrint(
+            &rbuf,
+            "*2\r\n${d}\r\n{s}\r\n$4\r\n3:11\r\n$4\r\nMSVP\r\n$-1\r\n:1\r\n",
+            .{ fld.len, fld },
+        ),
         dl,
     );
     try std.testing.expect((try tier.fetchFromConn(&client, std.testing.allocator, ns, anchorHash(&ids), &ids, 0)) == null);

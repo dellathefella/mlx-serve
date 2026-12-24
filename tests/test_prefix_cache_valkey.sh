@@ -91,6 +91,12 @@ class Handler(socketserver.StreamRequestHandler):
                 keys = list(hashes.get(args[1], {}))
                 body = b"".join(f"${len(k)}\r\n".encode() + k + b"\r\n" for k in keys)
                 out = f"*{len(keys)}\r\n".encode() + body
+            elif cmd == b"HGETALL":
+                items = []
+                for k, v in hashes.get(args[1], {}).items():
+                    items.extend((k, v))
+                body = b"".join(f"${len(x)}\r\n".encode() + x + b"\r\n" for x in items)
+                out = f"*{len(items)}\r\n".encode() + body
             else:
                 out = b":1\r\n"
             self.wfile.write(out)
