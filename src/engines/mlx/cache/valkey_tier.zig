@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const env = @import("../../../env.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const os_mutex = @import("../../../sdk/util/os_mutex.zig");
@@ -72,6 +73,10 @@ pub const Namespace = struct {
         };
         std.hash.autoHash(&h1, fields);
         std.hash.autoHash(&h2, fields);
+        std.hash.autoHash(&h1, build_options.wire_id);
+        std.hash.autoHash(&h2, build_options.wire_id);
+        h1.update(build_options.version);
+        h2.update(build_options.version);
         return .{ .hi = h1.final(), .lo = h2.final() };
     }
 };
