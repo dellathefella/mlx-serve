@@ -5772,15 +5772,15 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
 }
 
 /// The routed and shared rows this rank holds on the fused mxfp4 launches (`[R, dim]`), or null where they decline or R
-/// passes the group's cap (`tp_moe_rows`): the down launch's hc expand over one copy with no residual and a unit post
-/// is the MoE output itself.
+/// passes the group's cap (`tp_moe_rows`): `NO_EXPAND` writes the summed rows straight out without loading the dummy unit
+/// residual, post, or comb buffers.
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
     if (dim(h, 0) > m.tp_moe_rows) return null;
     const act = try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts) orelse return null;
     const R = dim(h, 0);
     const one = &m.tp_units[R - 1];
-    const y = try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, one.pre, one) orelse return null;
+    const y = try dkern.moe_fp4.moeDownNoExpand(sc, kf, ly, act, idx, one.pre, one) orelse return null;
     return try sc.reshape(y, &.{ ci(R), ci(dim(h, 1)) });
 }
 
@@ -6766,6 +6766,15 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // Concatenate strided [span, groups, rank] views once, avoiding a flattening copy per span.
     const join_groups = direct_woa and sp.L == 8192;
     var woa_dense = none;
+    // Under TP, batch spans up to DENSE_ROWS so wo_b dequantizes once and runs dense GEMM instead of per-span QMM.
+    const tp_wob_group: usize = if (m.tp != null and sp.L >= DENSE_ROWS and sp.span < DENSE_ROWS)
+        @max(1, @min(n_spans, DENSE_ROWS / @max(sp.span, 1)))
+    else
+        1;
+    var wob_dense = none;
+    const tp_oas = try gpa.alloc(A, tp_wob_group);
+    defer gpa.free(tp_oas);
+    var in_wob: usize = 0;
     // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
     // (`woaRun`); a run of one span is the span-by-span path.
     const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
@@ -6805,7 +6814,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     if (sp_tp) |tp| try spIndexSpans(m, gpa, st, sp, li, pa.h, pj.qr, tp);
     const sp_picked = sp_tp != null;
     const pairs = @import("prompt/index_pair.zig");
-    const paired_idx = resident_wide and ig_r == 2 and ly.idx != null and pairs.fits(&ly.idx.?, sp.span, sp.L);
+    const paired_idx = (resident_wide or (m.tp != null and !sp_picked and mlx.streamIsGpu(m.s) and
+        m.streamed == null and m.trace == null and st.verify == null and
+        sp.offs.len == 0 and sp.floor == null and m.act == .bfloat16)) and
+        ig_r == 2 and ly.idx != null and pairs.fits(&ly.idx.?, sp.span, sp.L);
     var pair: pairs.Pair = undefined;
     const src_ratio = if (m.ratio(li) == 0) 0 else m.ratio(m.latest(li, Dsv41Model.isIndexSource));
     for (0..n_spans) |k| {
@@ -6855,9 +6867,25 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         } else {
             if (!direct_woa and woa_dense.ctx == null and ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) woa_dense = try ly.wo_a.dense(&sc, m.act);
             const oa = try attnOutASpan(&ssc, m, ly, o_k, if (woa_dense.ctx != null) woa_dense else null, join_groups);
-            // A tensor split sums each span's wo_b on the CPU stream while the GPU runs the next span's attention.
-            heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
-            n_heads += 1;
+            if (m.tp != null) {
+                tp_oas[in_wob] = try sc.keep(ssc.out(oa));
+                in_wob += 1;
+                if (in_wob == tp_wob_group or k + 1 == n_spans) {
+                    if (wob_dense.ctx == null and ly.wo_b.ext == null and ly.wo_b.s.ctx != null and m.act != .float32 and sp.L >= DENSE_ROWS)
+                        wob_dense = try ly.wo_b.dense(&sc, m.act);
+                    const batch_oa = if (in_wob == 1) tp_oas[0] else try sc.concat(tp_oas[0..in_wob], 0);
+                    const local_y = if (wob_dense.ctx != null)
+                        try sc.matmul(batch_oa, try sc.t2(wob_dense))
+                    else
+                        try ly.wo_b.apply(&sc, batch_oa);
+                    heads[n_heads] = try sc.keep(sc.out(try tpSum(&sc, m, local_y)));
+                    n_heads += 1;
+                    in_wob = 0;
+                }
+            } else {
+                heads[n_heads] = try sc.keep(ssc.out(oa));
+                n_heads += 1;
+            }
         }
         if (!sp_picked) {
             hold(&sp.topks[k], sh.topk);

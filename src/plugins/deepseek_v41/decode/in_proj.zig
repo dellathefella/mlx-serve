@@ -27,8 +27,9 @@ const STAGE_OUTS = [_][*:0]const u8{"h"};
 /// The first Apple GPU family (M3) that runs its 640-thread groups at every row count: M1 and M2 cap a pipeline's
 /// threads by its registers, and R = 6 with bf16 rows compiles for fewer.
 const first_gen = 15;
-/// The most rows whose stream every threadgroup re-reads and collapses: past two the re-reads cost more than the stage launch.
-const fuse_rows = 2;
+/// The most rows whose stream every threadgroup re-reads and collapses: past one the re-reads cost more than the stage
+/// launch on M3 Ultra (`g15d`: R=2 fused measures 1.62-1.72x slower than R=3 staged across all layer kinds).
+const fuse_rows = 1;
 /// Output rows a threadgroup: q_kv's quantized rows, and the bf16 rows of weights_proj and the compressor.
 const rt = 4;
 /// The stream's copies, and the hc mixes the layer makes (`(2 + hc) * hc`).

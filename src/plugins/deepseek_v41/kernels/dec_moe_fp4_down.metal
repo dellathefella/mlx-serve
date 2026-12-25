@@ -24,8 +24,12 @@ if (sgi == 0 && lane < uint(NC * HC)) {
   const uint d = d0 + cc;
   float s = 0.0f;
   for (int j = 0; j <= TOPK; ++j) s += part[cc * (TOPK + 1) + j];
-  const float y = float(T(s));
-  float a = 0.0f;
-  for (int j = 0; j < HC; ++j) a = metal::fma(comb[(r * HC + j) * HC + h], float(res[(r * HC + j) * N + d]), a);
-  out[(r * HC + h) * N + d] = T(metal::fma(post[r * HC + h], y, a));
+  if constexpr (NO_EXPAND) {
+    out[r * N + d] = T(s);
+  } else {
+    const float y = float(T(s));
+    float a = 0.0f;
+    for (int j = 0; j < HC; ++j) a = metal::fma(comb[(r * HC + j) * HC + h], float(res[(r * HC + j) * N + d]), a);
+    out[(r * HC + h) * N + d] = T(metal::fma(post[r * HC + h], y, a));
+  }
 }
