@@ -219,7 +219,7 @@ struct ServerOptions: Codable, Equatable {
     var prefixCacheDisk: String = "10GB"
     /// `--prefix-cache-valkey`: remote Valkey/Redis tier for the prefix cache.
     var enablePrefixCacheValkey: Bool = false
-    /// Endpoint (`host[:port]` or `valkey://[[user]:pass@]host[:port][/db]`) when `enablePrefixCacheValkey` is on.
+    /// Endpoint (`host[:port]` or `valkey://[[user]:pass@]host[:port][?ttl=<secs>]`) when `enablePrefixCacheValkey` is on.
     var prefixCacheValkey: String = ""
     /// `--prefix-cache-valkey-namespace`: key prefix in Valkey (empty = server default `mlx-serve`).
     var prefixCacheValkeyNamespace: String = ""
@@ -257,33 +257,17 @@ struct ServerOptions: Codable, Equatable {
         var querySuffix = ""
         if let qIdx = rest.firstIndex(of: "?") {
             let query = String(rest[rest.index(after: qIdx)...])
-            guard !query.isEmpty else { return nil }
-            for pair in query.split(separator: "&", omittingEmptySubsequences: false) {
-                guard let eq = pair.firstIndex(of: "=") else { return nil }
-                let k = String(pair[..<eq])
-                let v = String(pair[pair.index(after: eq)...])
-                if k == "ttl" {
-                    guard UInt32(v) != nil else { return nil }
-                } else if k == "ns" || k == "namespace" {
-                    guard isValidValkeyNamespace(v) else { return nil }
-                } else {
-                    return nil
-                }
-            }
+            // Match `src/sdk/util/valkey_url.zig`: only a single `ttl=<u32>` query param is accepted.
+            guard query.hasPrefix("ttl="),
+                  let ttlStr = query.dropFirst(4).isEmpty ? nil : String(query.dropFirst(4)),
+                  ttlStr.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  UInt32(ttlStr) != nil else { return nil }
             querySuffix = "?\(query)"
             rest = rest[..<qIdx]
         }
 
-        var pathSuffix = ""
-        if let slashIdx = rest.firstIndex(of: "/") {
-            guard !schemePrefix.isEmpty else { return nil }
-            let dbStr = String(rest[rest.index(after: slashIdx)...])
-            if !dbStr.isEmpty {
-                guard UInt16(dbStr) != nil else { return nil }
-            }
-            pathSuffix = String(rest[slashIdx...])
-            rest = rest[..<slashIdx]
-        }
+        // `valkey_url.zig` rejects `/db` paths and trailing slashes.
+        guard !rest.contains("/") else { return nil }
 
         var userPrefix = ""
         var extractedPassword: String? = nil
@@ -327,14 +311,14 @@ struct ServerOptions: Codable, Equatable {
             : nil
 
         return SanitizedValkeyLaunch(
-            endpoint: "\(schemePrefix)\(userPrefix)\(hostPort)\(pathSuffix)\(querySuffix)",
+            endpoint: "\(schemePrefix)\(userPrefix)\(hostPort)\(querySuffix)",
             namespace: cliNs,
             password: extractedPassword
         )
     }
 
     var effectiveValkeyLaunch: SanitizedValkeyLaunch? {
-        guard enablePrefixCacheValkey else { return nil }
+        guard enablePrefixCacheValkey, hotPrefixCacheEnabled, prefixCacheEntries > 0 else { return nil }
         return Self.sanitizeValkeyEndpoint(prefixCacheValkey, namespace: prefixCacheValkeyNamespace)
     }
     /// Registry residency cap (`--max-resident-mem`), in GiB. 0 = Auto, the
@@ -730,7 +714,8 @@ struct ServerOptions: Codable, Equatable {
         aneSlots == other.aneSlots &&
         maxConcurrent == other.maxConcurrent &&
         batchedDecode == other.batchedDecode &&
-        prefillDecodeShare == other.prefillDecodeShare &&
+        min(max(prefillDecodeShare, Self.prefillDecodeShareRange.lowerBound), Self.prefillDecodeShareRange.upperBound) ==
+            min(max(other.prefillDecodeShare, Self.prefillDecodeShareRange.lowerBound), Self.prefillDecodeShareRange.upperBound) &&
         kvQuant == other.kvQuant &&
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
@@ -1532,7 +1517,7 @@ extension ServerOptions {
             needsRestart: true),
         "prefixCacheValkey": .init(
             title: "Valkey endpoint",
-            explainer: "Host and port of your Valkey or Redis server (for example 10.0.6.10:6379 or valkey://:password@host:6379/0).",
+            explainer: "Host and port of your Valkey or Redis server (for example 10.0.6.10:6379 or valkey://10.0.6.10:6379?ttl=86400). Plain TCP only (no rediss://, /db, or ?ns=). Prefer MLX_SERVE_VALKEY_PASSWORD over inline :password@ credentials.",
             needsRestart: true),
         "prefixCacheValkeyNamespace": .init(
             title: "Valkey namespace",

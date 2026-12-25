@@ -1280,8 +1280,8 @@ pub fn main(init: std.process.Init) !void {
             server_mod.launch().prefix_cache_valkey = if (parsed != null) args[i] else "";
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey-namespace") and i + 1 < args.len) {
             i += 1;
-            server_mod.launch().prefix_cache_valkey_namespace = @import("sdk/util/valkey_url.zig").validateNamespace(args[i]) catch {
-                log.err("--prefix-cache-valkey-namespace: invalid namespace '{s}'\n", .{args[i]});
+            server_mod.launch().prefix_cache_valkey_namespace = @import("sdk/util/valkey_url.zig").validateNamespace(args[i]) catch |err| {
+                log.err("--prefix-cache-valkey-namespace: invalid namespace ({s})\n", .{@errorName(err)});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--recall")) {

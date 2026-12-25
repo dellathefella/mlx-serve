@@ -259,9 +259,7 @@ class ServerManager: ObservableObject {
 
         var environment = Self.launchEnvironment()
         environment[AgentConfigs.keyEnv] = APIClient.localKey.isEmpty ? nil : APIClient.localKey
-        if let valkeyPw = options.effectiveValkeyLaunch?.password {
-            environment[ServerOptions.valkeyPasswordEnv] = valkeyPw
-        }
+        environment[ServerOptions.valkeyPasswordEnv] = options.effectiveValkeyLaunch?.password
         proc.environment = environment
 
         // Echo the launch command at the top of the log (the buffer was just

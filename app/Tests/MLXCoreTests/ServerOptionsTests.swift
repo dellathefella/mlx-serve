@@ -1248,10 +1248,10 @@ extension ServerOptionsTests {
         XCTAssertFalse(ServerOptions().serverLaunchEquals(opts))
 
         // Default namespace omits --prefix-cache-valkey-namespace; inline passwords leave argv for env.
-        opts.prefixCacheValkey = "valkey://alice:s3cr3t@10.0.6.10:6379/2?ttl=3600"
+        opts.prefixCacheValkey = "valkey://alice:s3cr3t@10.0.6.10:6379?ttl=3600"
         opts.prefixCacheValkeyNamespace = "mlx-serve"
         let authArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
-        XCTAssertTrue(contains(authArgs, flag: "--prefix-cache-valkey", value: "valkey://alice@10.0.6.10:6379/2?ttl=3600"))
+        XCTAssertTrue(contains(authArgs, flag: "--prefix-cache-valkey", value: "valkey://alice@10.0.6.10:6379?ttl=3600"))
         XCTAssertFalse(authArgs.joined(separator: " ").contains("s3cr3t"))
         XCTAssertFalse(authArgs.contains("--prefix-cache-valkey-namespace"))
         XCTAssertEqual(opts.effectiveValkeyLaunch?.password, "s3cr3t")
@@ -1261,8 +1261,14 @@ extension ServerOptionsTests {
                                flag: "--prefix-cache-valkey", value: "redis://10.0.6.10:6379"))
         XCTAssertEqual(opts.effectiveValkeyLaunch?.password, "onlypw")
 
-        // Malformed inputs never emit an arg that main.zig exits(1) on.
-        for bad in ["", "off", "0", "rediss://10.0.6.10:6379", ":6379", "10.0.6.10:70000", "10.0.6.10 6379"] {
+        // RAM prefix cache off suppresses Valkey flags and env injection.
+        var ramOff = opts
+        ramOff.hotPrefixCacheEnabled = false
+        XCTAssertNil(ramOff.effectiveValkeyLaunch)
+        XCTAssertFalse(ramOff.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--prefix-cache-valkey"))
+
+        // Malformed inputs (including /db and ?ns= rejected by valkey_url.zig) never emit an arg that main.zig exits(1) on.
+        for bad in ["", "off", "0", "rediss://10.0.6.10:6379", ":6379", "10.0.6.10:70000", "10.0.6.10 6379", "valkey://10.0.6.10:6379/0", "valkey://10.0.6.10:6379/2", "valkey://10.0.6.10?ns=foo", "valkey://10.0.6.10?ttl=60&ns=foo"] {
             opts.prefixCacheValkey = bad
             XCTAssertFalse(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--prefix-cache-valkey"), bad)
         }

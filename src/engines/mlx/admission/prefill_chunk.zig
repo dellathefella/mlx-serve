@@ -1838,10 +1838,19 @@ test "dsv41 prefill: TP=2 halves sharded working-set terms and idx_group caps 1M
     tp2.dist_shard = .{ .rank = 0, .size = 2 };
     const single_1m = dsv41PrefillMemoryNeeded(&single, single.contextCap(), 8192);
     const tp2_1m = dsv41PrefillMemoryNeeded(&tp2, tp2.contextCap(), 8192);
-    try t.expect(tp2_1m < single_1m);
     const single_8k = dsv41PrefillMemoryNeeded(&single, 8192, 8192);
     const tp2_8k = dsv41PrefillMemoryNeeded(&tp2, 8192, 8192);
-    try t.expect(tp2_8k < single_8k);
+    // At 1M context, `idx_bytes` is capped at 2.5 GiB (same on single and tp2), so 1M and 8k share the exact TP delta.
+    try t.expectEqual(single_1m - tp2_1m, single_8k - tp2_8k);
+    try t.expect(single_8k - tp2_8k > 1 << 30);
+    // Check `idx_group.bound_bytes` cap lowers 1M bill below raw 3.0 GiB * 5/4 (diff == 0.5 GiB * 5/4).
+    const c: u64 = 8192;
+    const d: u64 = single.hidden_size;
+    const hd: u64 = single.head_dim;
+    const raw_8k_moe_half = c * single.num_experts_per_tok * ((3 * single.moe_intermediate_size) - (3 * single.moe_intermediate_size) / 2) * 2;
+    const proj_half = (c * single.num_attention_heads * hd * 2 * @as(u64, if (@import("../../../mlx/device.zig").naxAvailable()) 2 else 4)) / 2;
+    try t.expect(single_8k - tp2_8k > (raw_8k_moe_half + proj_half));
+    _ = d;
 }
 
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {

@@ -3012,7 +3012,7 @@
 "Valkey remote prefix cache" = "Valkey 远程前缀缓存";
 "Share conversation prefixes across hosts via a trusted Valkey or Redis server. Plain TCP sends passwords, token IDs, and K/V state in the clear, and anyone with write access to that server controls imported K/V state (checksums catch corruption, not forgery)." = "通过受信任的 Valkey 或 Redis 服务器在主机间共享对话前缀。明文 TCP 会以未加密方式发送密码、token ID 和 K/V 状态，且拥有该服务器写入权限的任何人均可控制导入的 K/V 状态（校验和仅检测数据损坏，无法防止伪造）。";
 "Valkey endpoint" = "Valkey 端点地址";
-"Host and port of your Valkey or Redis server (for example 10.0.6.10:6379 or valkey://:password@host:6379/0)." = "Valkey 或 Redis 服务器的主机与端口（例如 10.0.6.10:6379 或 valkey://:password@host:6379/0）。";
+"Host and port of your Valkey or Redis server (for example 10.0.6.10:6379 or valkey://10.0.6.10:6379?ttl=86400). Plain TCP only (no rediss://, /db, or ?ns=). Prefer MLX_SERVE_VALKEY_PASSWORD over inline :password@ credentials." = "Valkey 或 Redis 服务器的主机与端口（例如 10.0.6.10:6379 或 valkey://10.0.6.10:6379?ttl=86400）。仅支持明文 TCP（不支持 rediss://、/db 或 ?ns=）。建议使用 MLX_SERVE_VALKEY_PASSWORD 而非内联 :password@ 凭据。";
 "Valkey namespace" = "Valkey 命名空间";
 "Key prefix used to isolate this server or cluster on a shared Valkey instance; leave blank for mlx-serve." = "在共用 Valkey 实例上隔离此服务器或集群的键前缀；留空则默认使用 mlx-serve。";
 "Valkey cache" = "Valkey 缓存";

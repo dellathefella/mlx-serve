@@ -2777,8 +2777,16 @@ private struct PerformanceSectionContent: View {
                     .labelsHidden()
                     .toggleStyle(.switch).font(.app(.body))
             }
+            if appState.serverOptions.enablePrefixCacheValkey && (!appState.serverOptions.hotPrefixCacheEnabled || appState.serverOptions.prefixCacheEntries <= 0) {
+                Text("Valkey requires the RAM prefix cache to be enabled with entries > 0.")
+                    .font(.app(.caption))
+                    .foregroundStyle(.orange)
+                    .padding(.bottom, 4)
+            }
         }
         if let m = meta["prefixCacheValkey"], appState.serverOptions.enablePrefixCacheValkey {
+            let rawEp = appState.serverOptions.prefixCacheValkey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedEp = ServerOptions.sanitizeValkeyEndpoint(rawEp)
             SettingsRow(
                 title: m.title,
                 explainer: m.explainer,
@@ -2788,8 +2796,20 @@ private struct PerformanceSectionContent: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 210)
             }
+            if !rawEp.isEmpty && parsedEp == nil {
+                Text("Invalid endpoint. Use host[:port] or valkey://host[:port][?ttl=secs] (no rediss://, /db, or ?ns=).")
+                    .font(.app(.caption))
+                    .foregroundStyle(.orange)
+                    .padding(.bottom, 4)
+            } else if parsedEp?.password != nil {
+                Text("Inline passwords are stored in plaintext preferences; prefer MLX_SERVE_VALKEY_PASSWORD.")
+                    .font(.app(.caption))
+                    .foregroundStyle(.orange)
+                    .padding(.bottom, 4)
+            }
         }
         if let m = meta["prefixCacheValkeyNamespace"], appState.serverOptions.enablePrefixCacheValkey {
+            let rawNs = appState.serverOptions.prefixCacheValkeyNamespace.trimmingCharacters(in: .whitespacesAndNewlines)
             SettingsRow(
                 title: m.title,
                 explainer: m.explainer,
@@ -2798,6 +2818,12 @@ private struct PerformanceSectionContent: View {
                 TextField("", text: opts.prefixCacheValkeyNamespace, prompt: Text("mlx-serve"))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 150)
+            }
+            if !rawNs.isEmpty && !ServerOptions.isValidValkeyNamespace(rawNs) {
+                Text("Invalid namespace — falls back to mlx-serve until fixed.")
+                    .font(.app(.caption))
+                    .foregroundStyle(.orange)
+                    .padding(.bottom, 4)
             }
         }
     }

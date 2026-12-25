@@ -140,13 +140,19 @@ struct UsageDashboardSheet: View {
 
     // MARK: - Charts
 
+    private static func formatValkeyBytes(_ bytes: Int64) -> String {
+        let clamped = max(0, bytes)
+        if clamped > 0 && clamped < 1024 * 1024 {
+            return String(format: "%.0f KB", max(1.0, Double(clamped) / 1024.0))
+        }
+        return MemoryInfo.format(clamped)
+    }
+
     private func valkeySection(_ vk: ValkeyCacheStats) -> some View {
-        let statusDetail: String = if !vk.healthy, vk.errors > 0 {
+        let statusDetail: String = if vk.errors > 0 {
             L10n.format("Errors: %lld", vk.errors)
         } else if vk.stagedBytes > 0 {
-            L10n.format("In flight: %@", MemoryInfo.format(vk.stagedBytes))
-        } else if vk.errors > 0 {
-            L10n.format("Errors: %lld", vk.errors)
+            L10n.format("In flight: %@", Self.formatValkeyBytes(vk.stagedBytes))
         } else {
             L10n.text("Idle")
         }
@@ -159,12 +165,15 @@ struct UsageDashboardSheet: View {
                           detail: statusDetail)
                 UsageTile(label: "Valkey restores",
                           value: restoreValue,
-                          detail: L10n.format("%lld hits · %@ tokens", vk.hits, UsageFormat.compact(vk.tokensRestored)))
+                          detail: L10n.format("%@ hits · %@ misses · %@ tokens",
+                                              ThroughputSnapshot.formatTokens(vk.hits),
+                                              ThroughputSnapshot.formatTokens(vk.misses),
+                                              UsageFormat.compact(vk.tokensRestored)))
                 UsageTile(label: "Valkey traffic",
                           value: ThroughputSnapshot.formatTokens(vk.stores),
                           detail: L10n.format("%@ read · %@ stored",
-                                              MemoryInfo.format(max(0, vk.bytesRestored)),
-                                              MemoryInfo.format(max(0, vk.bytesStored))))
+                                              Self.formatValkeyBytes(vk.bytesRestored),
+                                              Self.formatValkeyBytes(vk.bytesStored)))
             }
         }
     }

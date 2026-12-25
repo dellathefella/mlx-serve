@@ -733,7 +733,7 @@ test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefil
     }
 }
 
-test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED never encode" {
+test "deepseek_v41 CED encode interior: all_rows, pair and disabled CED never encode" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

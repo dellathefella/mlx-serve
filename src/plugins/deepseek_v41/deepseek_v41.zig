@@ -2192,7 +2192,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     const batches = mlx.streamIsGpu(s) and opts.pair == null and !opts.streamed_experts;
     if (batches) {
         m.dec_batch = try DecBatch.build();
-        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention a launch a run of states, and keeps a layer's stream whole\n", .{});
+        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel{s}, and keeps a layer's stream whole\n", .{if (m.dec_batch.?.attn != null) ", runs the states' attention a launch a run of states" else ""});
     }
     m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
     m.streamed_experts = opts.streamed_experts;
@@ -2466,8 +2466,9 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     const attn = proj + per_head_attn + (if (nax) 0 else span * topk * hd * 4 * 2);
     // `idx_group.groupSpans` bounds live indexer scratch at `bound_bytes` (or a single span when larger).
     const idx_bytes = @min(span * seq * 4 * 3, @max(igroup.bound_bytes, span * seq * igroup.cell_bytes));
-    // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
-    const moe_bytes = (@min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2) / tp_size;
+    // A pair's gate/up rows (split across TP ranks), its activation, and its down output row `d` (full per rank before `tpSum`).
+    // Callers must pass an unsharded `ModelConfig` when `dist_shard` is set.
+    const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * ((3 * config.moe_intermediate_size) / tp_size + d) * 2;
     return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) / tp_size + floor) * 5 / 4;
 }
 /// a streamed bank's wide call of `rows` rows holds its early shared expert's evaluation through the MoE
@@ -6006,7 +6007,16 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
 /// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
 /// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
-    if (want == .encode and (m.ced_split == null or m.pair != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
+    if (want == .encode) {
+        if (m.ced_split == null or m.pair != null or st.verify != null) return error.Dsv41EncodeUnsupported;
+        if (st.snap_at) |at| {
+            const len: usize = switch (ids) {
+                .host => |h| h.len,
+                .gpu => |t| mlx.mlx_array_size(t),
+            };
+            if (at == st.n + len) return error.Dsv41EncodeUnsupported;
+        }
+    }
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
     m.ablation = st.ablation;
@@ -6100,6 +6110,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         const tight = eng_on and engram.cacheTight(system.getAvailableMemBytes(), system.getTotalMemBytes());
         for (m.engrams) |*e| e.table.pastCache(tight);
     }
+    const hist_len = st.hist.items.len;
+    errdefer st.hist.shrinkRetainingCapacity(hist_len);
     if (eng_early) {
         eng_ids = try engramIds(m, gpa, st, ids.host, images);
         if (eng_on) prefetch = try engramPrefetch(m, gpa, st, eng_tables, ids.host, eng_ids, span, images);
@@ -6922,7 +6934,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
 }
 
-/// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`, NAX GPUs only).
+/// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`).
 fn spIndexFits(m: *const Dsv41Model, sp: *const Spans, li: usize) ?Shard {
     const tp = m.tp orelse return null;
     const ly = &m.layers[li];
@@ -7947,6 +7959,7 @@ fn snapshotIfDue(m: *Dsv41Model) !void {
 pub fn snapshotStateIfDue(st: *State, gen: u64) !void {
     const at = st.snap_at orelse return;
     if (st.n != at) return;
+    if (st.decoder_stale) return error.Dsv41SnapshotOnStaleState;
     const layers = try st.gpa.alloc(Snap.LSnap, st.layers.len);
     errdefer st.gpa.free(layers);
     const ds = try st.gpa.alloc(A, st.ds.len);
@@ -8868,7 +8881,6 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
 
 test "dsv41 dec embedding: resident bf16 verifies start with the gathered bytes ready" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!device.naxAvailable()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
     var m: Dsv41Model = undefined;
