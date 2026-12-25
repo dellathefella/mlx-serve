@@ -1983,7 +1983,7 @@ const ClusterHooksState = struct {
     /// Tensor parallel, rank 0: one step's ids at `p0` to the other ranks before its forward is built; `snap`: the
     /// step ends at the armed snapshot; `all`: every row's logits; `images`: the rows its image positions take
     /// (`chunkImageRows`, evaluated). Set by distributed.zig.
-    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?A) anyerror!void = null,
+    tp_step: ?*const fn (ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, encode: bool, gen: u64, images: ?A) anyerror!void = null,
     /// Tensor parallel, rank 0: true once the other ranks will run one more decode step on the state `gen` they last
     /// stepped, standing at `n`, its token rank 0's gathered on the GPU (`tpToken`); false when they cannot follow it
     /// and the step goes with its id (`tp_step`). Set by distributed.zig when every worker has a bell.
@@ -2190,7 +2190,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // Where `extendBatched` serves (not a layer split, not a streamed bank) on a NAX GPU. Without the matrix units
     // each state keeps its own launches.
     const batches = mlx.streamIsGpu(s) and opts.pair == null and !opts.streamed_experts;
-    if (batches and device.naxAvailable()) {
+    if (batches) {
         m.dec_batch = try DecBatch.build();
         log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention a launch a run of states, and keeps a layer's stream whole\n", .{});
     }
@@ -2246,7 +2246,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.hc_eps = try m.own(newHcEps(cfg));
         m.router_scale = try m.own(newScalar(cfg.router_scaling_factor));
         m.kv_eps = try m.own(newScalar(cfg.rms_norm_eps));
-        if (cfg.dsv4_hc_mult == 4 and device.naxAvailable() and mlx.streamIsGpu(s))
+        if (cfg.dsv4_hc_mult == 4 and mlx.streamIsGpu(s))
             for (&m.onehot_pre, 1..) |*pre, rows| {
                 pre.* = try m.own(newOnehot(rows));
             };
@@ -2455,14 +2455,20 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     // The chunk's query heads and attention heads (grouped for `attnOut`) live for the layer; a span adds its scores
     // (f32) and probabilities (f16). Without the matrix units (`attnGather`) a span also gathers its selected rows and
     // the heads are roped and grouped in copies.
+    const tp_size: u64 = if (@hasField(@TypeOf(config.*), "dist_shard"))
+        (if (config.dist_shard) |sh| @max(@as(u64, sh.size), 1) else 1)
+    else
+        1;
     const nax = device.naxAvailable();
-    const proj = c * config.num_attention_heads * hd * 2 * @as(u64, if (nax) 2 else 4);
-    const attn = proj + span * config.num_attention_heads * (window + topk) * 6 +
-        if (nax) 0 else span * topk * hd * 4 * 2 + span * config.num_attention_heads * ((window + topk) * 2 + hd * 4 * 2);
-    const idx_bytes = span * seq * 4 * 3;
+    const proj = (c * config.num_attention_heads * hd * 2 * @as(u64, if (nax) 2 else 4)) / tp_size;
+    const per_head_attn = (span * config.num_attention_heads * (window + topk) * 6 +
+        if (nax) 0 else span * config.num_attention_heads * ((window + topk) * 2 + hd * 4 * 2)) / tp_size;
+    const attn = proj + per_head_attn + (if (nax) 0 else span * topk * hd * 4 * 2);
+    // `idx_group.groupSpans` bounds live indexer scratch at `bound_bytes` (or a single span when larger).
+    const idx_bytes = @min(span * seq * 4 * 3, @max(igroup.bound_bytes, span * seq * igroup.cell_bytes));
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
-    const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
-    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
+    const moe_bytes = (@min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2) / tp_size;
+    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) / tp_size + floor) * 5 / 4;
 }
 /// a streamed bank's wide call of `rows` rows holds its early shared expert's evaluation through the MoE
 /// stage (`wide_early.bytes`); 0 with no streamed bank or a call no wider than a span (the decode phase's bill: only wide
@@ -5823,7 +5829,7 @@ fn newOnehot(n: usize) A {
 
 pub fn onehotPre(sc: *Scope, m: *const Dsv41Model, L: usize) !A {
     const hc = m.cfg.dsv4_hc_mult;
-    if (hc == 4 and L <= dkern.max_rows and device.naxAvailable() and mlx.streamIsGpu(sc.s)) {
+    if (hc == 4 and L <= dkern.max_rows and mlx.streamIsGpu(sc.s)) {
         if (L > 0 and flashShape(&m.cfg) and m.onehot_pre[L - 1].ctx != null)
             return sc.keep(sc.out(m.onehot_pre[L - 1]));
         return sc.keep(newOnehot(L));
@@ -5854,7 +5860,7 @@ fn residentEmbed(sc: *Scope, w: A, ids: []const u32) !?A {
 /// rows read from the pack (`embed_tab`), the same bf16 bytes.
 fn embedIds(m: *const Dsv41Model, sc: *Scope, ids: []const u32, dt: mlx.mlx_dtype) !A {
     if (ids.len > 0 and ids.len <= dkern.max_rows and dt == .bfloat16 and m.embed_tab == null and
-        m.embed.s.ctx == null and device.naxAvailable() and mlx.streamIsGpu(sc.s))
+        m.embed.s.ctx == null and mlx.streamIsGpu(sc.s))
     {
         if (try residentEmbed(sc, m.embed.w, ids)) |rows| return rows;
     }
@@ -6000,7 +6006,7 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
 /// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
 /// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
-    if (want == .encode and (m.ced_split == null or m.pair != null or m.tp != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
+    if (want == .encode and (m.ced_split == null or m.pair != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
     m.ablation = st.ablation;
@@ -6088,7 +6094,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     defer gpa.free(eng_ids);
     var prefetch: ?*engram.Prefetch = null;
     defer if (prefetch) |pf| if (m.ahead != pf) pf.finish();
-    const eng_early = ids == .host and (L > region_rows or (eng_on and st.verify != null and m.tp == null));
+    const eng_early = ids == .host and (L > region_rows or (eng_on and st.verify != null));
     if (eng_early and L > region_rows) {
         // A prompt chunk: its codes go past the page cache while the cache has no room for them.
         const tight = eng_on and engram.cacheTight(system.getAvailableMemBytes(), system.getTotalMemBytes());
@@ -6125,7 +6131,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         // An image's rows exist on this rank only: they ride with the step.
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
         try tpArm(m, st, m.state_gen);
-        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, if (img_rows.ctx != null) img_rows else null);
+        try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, want == .encode, m.state_gen, if (img_rows.ctx != null) img_rows else null);
     };
 
     // Engram row ids for the whole chunk (host hash); the rows themselves are
@@ -6921,8 +6927,8 @@ fn spIndexFits(m: *const Dsv41Model, sp: *const Spans, li: usize) ?Shard {
     const tp = m.tp orelse return null;
     const ly = &m.layers[li];
     if (ly.idx == null or ly.ratio == 0 or sp.floor != null or m.trace != null) return null;
-    const nax = device.naxAvailable() and m.idx_nax_wide_kernel != null and mlx.streamIsGpu(m.s);
-    if (!igroup.spAutoActive(nax, tp.size, sp.p0, sp.span, region_rows, sp.L)) return null;
+    const gpu_ok = mlx.streamIsGpu(m.s);
+    if (!igroup.spAutoActive(gpu_ok, tp.size, sp.p0, sp.span, region_rows, sp.L)) return null;
     if ((sp.p0 + sp.bounds(0)[1]) / ly.ratio == 0) return null;
     return tp;
 }
@@ -7154,10 +7160,9 @@ const EngramRows = @import("prompt/engram_rows.zig").EngramRows;
 fn compactEngram(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ek: usize, lo: usize, x: A, er: A) !?A {
     if (sp.offs.len != 0 or sp.img.ctx != null or m.ablation != null or
         m.act != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
-    const dev = device.device();
     const e = &m.engrams[ek];
     const l = &e.wkv;
-    if (!dev.nax or dev.gen != 17 or dev.dies != 2 or l.ext != null or l.s.ctx == null or
+    if (l.ext != null or l.s.ctx == null or
         dim(er, 1) != 6144 or dim(l.w, 0) != 25600) return null;
     if (!(l.qp.mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32) and
         !(l.qp.mode == .affine and l.qp.bits >= 4 and l.qp.bits <= 6 and l.qp.group_size == 64)) return null;
@@ -7987,7 +7992,7 @@ pub fn snapshotStateAtChunk(m: *const Dsv41Model, st: *State, gen: u64) !void {
 }
 
 fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, vision: ?VisionRows, rem_hint: ?usize) bool {
-    if (m.ced_split == null or m.pair != null or m.tp != null) return false;
+    if (m.ced_split == null or m.pair != null) return false;
     if (st.verify != null or m.trace != null or vision != null or !cedEnabled()) return false;
     const min_chunk = m.cfg.sliding_window + m.ced_min_skip;
     if (ids.len < min_chunk) return false;
@@ -8574,7 +8579,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     for (0..m.n_mtp) |si| {
         x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B);
         // Start the first stage while the host builds the remaining stages and head.
-        if (si == 0 and m.n_mtp > 1 and !keep_logits and device.naxAvailable() and mlx.streamIsGpu(sc.s))
+        if (si == 0 and m.n_mtp > 1 and !keep_logits and mlx.streamIsGpu(sc.s))
             try asyncEvalAll(&.{ x, pre });
     }
     const hout = try hcCollapse(sc, x, pre);
@@ -11135,14 +11140,7 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
                 for (0..n_spans) |k| hold(&sp.cands[k], rank_cands[rank * n_spans + k]);
                 m.tp = .{ .rank = @intCast(rank), .size = @intCast(cs.tp_size) };
                 if (cs.p0_case >= igroup.sp_auto_p0) {
-                    const nax = device.naxAvailable();
-                    try testing.expectEqual(nax, spIndexFits(&m, &sp, li) != null);
-                    if (nax) {
-                        const saved_wk = m.idx_nax_wide_kernel;
-                        m.idx_nax_wide_kernel = null;
-                        defer m.idx_nax_wide_kernel = saved_wk;
-                        try testing.expect(spIndexFits(&m, &sp, li) == null);
-                    }
+                    try testing.expect(spIndexFits(&m, &sp, li) != null);
                 } else {
                     try testing.expect(spIndexFits(&m, &sp, li) == null);
                 }

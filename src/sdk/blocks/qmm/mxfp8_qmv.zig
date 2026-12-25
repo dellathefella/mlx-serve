@@ -22,7 +22,8 @@ var engaged = false;
 /// `w` [N, K/4] u32 e4m3 words, `sc` [N, K/32] e8m0.
 pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
-    // Measured on M4 (g16) and the M5 Ultra (g17); other generations keep MLX's kernel until someone measures them.
+    // Measured on M4 (g16) and the M5 Ultra (g17). Measured on M3 Ultra (g15d, DeepSeek-V4.1 TP=2):
+    // regressed plain_ms (+0.8 ms) and R=4..6 (+6.5..9.0 ms) vs MLX's stock kernel, so g15 stays excluded.
     const g = @import("../../../mlx/device.zig").deviceGeneration();
     if ((g.gen != 16 and g.gen != 17) or g.phone) return null;
     const dt = mlx.mlx_array_dtype(x);

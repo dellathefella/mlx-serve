@@ -1491,7 +1491,7 @@ extension ServerOptions {
             needsRestart: true),
         "prefillDecodeShare": .init(
             title: "Decode share during prefill",
-            explainer: "Share of wall time (0–90%, default 25%) kept for active replies while another request reads a long prompt. Set to Off to finish each prompt before interleaving.",
+            explainer: "Share of wall time (0–90%, default 25%) kept for active replies while another request reads a long prompt. Off (0%) disables narrower prefill chunks and mid-prefill admission of small requests.",
             needsRestart: true),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",

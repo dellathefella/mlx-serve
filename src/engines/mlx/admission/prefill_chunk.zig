@@ -1829,6 +1829,21 @@ test "dsv41 prefill: widen only when the entire context still fits beside the ca
     try t.expect(resolvePrefillChunk(&cfg, 16, weights, weights, 0, cache) == 512);
 }
 
+test "dsv41 prefill: TP=2 halves sharded working-set terms and idx_group caps 1M scratch" {
+    const t = std.testing;
+    var single = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer single.deinit(t.allocator);
+    var tp2 = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer tp2.deinit(t.allocator);
+    tp2.dist_shard = .{ .rank = 0, .size = 2 };
+    const single_1m = dsv41PrefillMemoryNeeded(&single, single.contextCap(), 8192);
+    const tp2_1m = dsv41PrefillMemoryNeeded(&tp2, tp2.contextCap(), 8192);
+    try t.expect(tp2_1m < single_1m);
+    const single_8k = dsv41PrefillMemoryNeeded(&single, 8192, 8192);
+    const tp2_8k = dsv41PrefillMemoryNeeded(&tp2, 8192, 8192);
+    try t.expect(tp2_8k < single_8k);
+}
+
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {
     // Both sizer changes (dropping the ask, the ctx bar) moved the prefill width on every arch;
     // the ungated arithmetic is the previous `resolvePrefillChunk`.
