@@ -547,6 +547,7 @@ pub const Dsv41Model = struct {
     route_kernel: mlx.mlx_fast_metal_kernel,
     hc_mix_kernel: mlx.mlx_fast_metal_kernel,
     hc_mix_nax_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    hc_mix_simd_kernel: ?mlx.mlx_fast_metal_kernel = null,
     trunk_int8: ?prefill_int8.Kernels = null,
     hc_norm_kernel: mlx.mlx_fast_metal_kernel,
     hc_stage_kernel: mlx.mlx_fast_metal_kernel,
@@ -679,6 +680,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.hc_mix_kernel);
         if (self.hc_mix_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.hc_mix_simd_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.trunk_int8) |pair| pair.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.topk_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.dense_f32x_kernel);
@@ -2263,6 +2265,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         if (m.hc_mix_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.hc_mix_simd_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.trunk_int8) |pair| pair.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.dense_f32x_kernel);
@@ -2340,11 +2343,15 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     mlx.installErrorHandler();
     try probeHcThreads(gpa, m);
     if (m.act == .bfloat16 and cfg.hidden_size == 5120 and cfg.dsv4_hc_mult == 4 and
-        opts.pair == null and opts.tp == null and !opts.streamed_experts and opts.quant == null and
-        mlx.streamIsGpu(s) and hcf.mixNaxDevice() and !exactWanted().on)
+        opts.pair == null and !opts.streamed_experts and opts.quant == null and
+        mlx.streamIsGpu(s) and !exactWanted().on)
     {
-        m.hc_mix_nax_kernel = try buildHcMixNax();
-        m.trunk_int8 = try prefill_int8.Kernels.init();
+        if (opts.tp == null and hcf.mixNaxDevice()) {
+            m.hc_mix_nax_kernel = try buildHcMixNax();
+            m.trunk_int8 = try prefill_int8.Kernels.init();
+        } else if (hcf.mixSimdDevice()) {
+            m.hc_mix_simd_kernel = try buildHcMixSimd();
+        }
     }
     try hcFuseInit(gpa, m);
     try probeTopkThreads(gpa, m);
@@ -3035,8 +3042,16 @@ pub fn buildHcMixNax() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_hc_mix_nax", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, hcf.mix_nax_source, MPP_HEADER);
 }
 
+pub fn buildHcMixSimd() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_hc_mix_simd", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, hcf.mix_simd_source, SIMD_MAT_HEADER);
+}
+
 fn useHcMixNax(m: *const Dsv41Model, rows: usize) bool {
     return rows >= 256 and m.hc_mix_nax_kernel != null and m.trace == null and m.stream_tap == null and m.ablation == null;
+}
+
+fn useHcMixSimd(m: *const Dsv41Model, rows: usize) bool {
+    return rows >= 256 and m.hc_mix_simd_kernel != null and m.trace == null and m.stream_tap == null and m.ablation == null;
 }
 
 /// `hcPreNormWide`'s mix kernel: `x`'s mix logits `[L, mix]` f32, which `hcNorm` turns into the split.
@@ -3044,7 +3059,8 @@ pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) 
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
     const nax = useHcMixNax(m, L);
-    const tg: usize = if (nax) hcf.mix_nax_threads else m.hc_tg;
+    const simd = !nax and useHcMixSimd(m, L);
+    const tg: usize = if (nax) hcf.mix_nax_threads else if (simd) hcf.mix_simd_threads else m.hc_tg;
     const cols = for (hc_mix_cols) |c| {
         if (mix % c == 0) break c;
     } else unreachable;
@@ -3057,6 +3073,8 @@ pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) 
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
         if (nax) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((L + 15) / 16 * tg), 1, 1));
+        } else if (simd) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((L + hcf.mix_simd_rows - 1) / hcf.mix_simd_rows * tg), 1, 1));
         } else {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(mix / cols * tg), ci((L + hc_mix_rows - 1) / hc_mix_rows), 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
@@ -3065,7 +3083,8 @@ pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) 
         }
         const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w, hc.scale, hc.base, eps }, 5);
         defer _ = mlx.mlx_vector_array_free(iv);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, if (nax) m.hc_mix_nax_kernel.? else m.hc_mix_kernel, iv, cfg, sc.s));
+        const kern = if (nax) m.hc_mix_nax_kernel.? else if (simd) m.hc_mix_simd_kernel.? else m.hc_mix_kernel;
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, kern, iv, cfg, sc.s));
     }
     var z = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
@@ -3441,7 +3460,7 @@ pub fn hcExpandNormLaunch(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *con
 /// with a separate collapse for the NAX mix and a fused launch where the ALU path supports it.
 fn attnHcWide(sc: *Scope, m: *const Dsv41Model, x: A, pres: A, ly: *const Layer, w2: ?A) !struct { pa: Normed, hp: A } {
     const eps = try hcEps(sc, m);
-    if (hcf_k != null and !useHcMixNax(m, dim(x, 0))) {
+    if (hcf_k != null and !useHcMixNax(m, dim(x, 0)) and !useHcMixSimd(m, dim(x, 0))) {
         const r = try hcMixNormFused(sc, m, x, pres, &ly.hc_attn, ly.attn_norm, w2, eps);
         return .{ .pa = r.n, .hp = r.h2 };
     }
@@ -5280,7 +5299,10 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
         return withShared(sc, m, ly, x, try rowSum(sc, try slotRows(sc, m, &sl, x, r.wts, null)));
     };
     if (ly.experts.ext) |*e| return withShared(sc, m, ly, x, try routedOutside(sc, m, e, x, r.idx, r.wts));
-    const y = try moePartial(sc, m, ly, x, r.idx, r.wts);
+    const y = if ((li < m.n_layers or m.draft_shard) and m.tp != null)
+        (try moeFused(sc, m, ly, x, r.idx, r.wts)) orelse try moePartial(sc, m, ly, x, r.idx, r.wts)
+    else
+        try moePartial(sc, m, ly, x, r.idx, r.wts);
     return if (li < m.n_layers or m.draft_shard) tpSum(sc, m, y) else sc.astype(y, m.act);
 }
 
@@ -5858,6 +5880,13 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
         pre.* = f.sf.pre;
         const part = try moeFused(sc, m, ly, f.h2, f.idx, f.wts) orelse try moePartial(sc, m, ly, f.h2, f.idx, f.wts);
         return hcExpand(sc, f.x1, try abl.ablate(sc, m, try tpSum(sc, m, part)), &f.sf);
+    }
+    if (li >= m.regions.len) {
+        const pf = try hcExpandPreNorm(sc, m, x, ao, sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
+        pre.* = pf.sp.pre;
+        const r = try route(sc, m, ly, pf.h, none);
+        const part = try moeFused(sc, m, ly, pf.h, r.idx, r.wts) orelse try moePartial(sc, m, ly, pf.h, r.idx, r.wts);
+        return hcExpand(sc, pf.x1, try abl.ablate(sc, m, try tpSum(sc, m, part)), &pf.sp);
     }
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
@@ -7785,7 +7814,7 @@ fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
     var h = std.hash.Wyhash.init(0x4141);
     // Hash values rather than struct padding or the model_type slice's process-local address.
     cacheSetting(&h, m.cfg);
-    if (m.hc_mix_nax_kernel != null) h.update(hcf.prefill_key);
+    if (m.hc_mix_nax_kernel != null) h.update(hcf.prefill_key) else if (m.hc_mix_simd_kernel != null) h.update(hcf.mix_simd_key);
     std.hash.autoHash(&h, .{ m.n_mtp, m.ds_block, m.span, m.moe_rows, m.ced_split, m.ced_min_skip, m.hc_tg, m.topk_tg, m.qat_off, m.attn_f16, m.tiered_kv, m.head.qp });
     var l: cache_codec.Layout = .{
         .layers = m.n_layers,
@@ -8573,22 +8602,30 @@ fn batchedHeads(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, b: *const De
 pub fn attnUsers(sc: *Scope, m: *const Dsv41Model, b: *const DecBatch, ly: *const Layer, q: A, users: []const dkern.attn.User, scale: f32, inv: A) !?A {
     const kern = b.attn orelse return null;
     if (m.dec.attn == null or m.exact.on) return null;
+    const has_nax = device.naxAvailable();
     const heads = mlx.getShape(q)[1];
     var runs: [region_rows]A = undefined;
     var n: usize = 0;
     var first: usize = 0;
     var row0: usize = 0;
     while (first < users.len) : (n += 1) {
-        const picks = users[first].picks();
+        const usr0 = users[first];
+        const picks = usr0.picks();
+        if (!has_nax and (usr0.rows < 5 or picks == 0)) {
+            runs[n] = try attnDecode(sc, m, ly, try sc.slice(q, 0, row0, row0 + usr0.rows), usr0.win, usr0.comp, usr0.topk, usr0.p0, scale, inv);
+            first += 1;
+            row0 += usr0.rows;
+            continue;
+        }
         const keys = m.cfg.sliding_window + picks;
         var last = first + 1;
-        var rows = users[first].rows;
+        var rows = usr0.rows;
         const splits = dkern.attn.splitsFor(keys, rows, heads) orelse return null;
         while (last < users.len and last - first < dkern.attn.USERS and users[last].picks() == picks) : (last += 1) {
+            if (!has_nax and users[last].rows < 5) break;
             if (dkern.attn.splitsFor(keys, users[last].rows, heads) != splits) break;
             rows += users[last].rows;
         }
-        if (!device.naxAvailable() and (rows < 5 or picks == 0)) return null;
         const run = (try dkern.attn.usersPartials(sc, kern, m, try sc.slice(q, 0, row0, row0 + rows), users[first..last], scale)) orelse return null;
         runs[n] = try attnMergeOn(sc, m, b.merge, ly, .{ run.p.acc, run.p.m, run.p.l }, run.p.splits, run.meta, inv);
         first = last;
@@ -8968,7 +9005,10 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
     const emb = try abl.ablate(sc, m, try embedIds(m, sc, uids, m.act));
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try onehotPre(sc, m, N * B);
-    for (0..m.n_mtp) |si| x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
+    for (0..m.n_mtp) |si| {
+        x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
+        if (si == 0 and m.n_mtp > 1 and mlx.streamIsGpu(sc.s)) try asyncEvalAll(&.{ x, pre });
+    }
     const firsts = try gpa.alloc(i32, N);
     defer gpa.free(firsts);
     for (firsts, t1s) |*f, t| f.* = @intCast(t);
@@ -9104,7 +9144,7 @@ fn stageTpFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A
     const si = li - m.n_layers;
     var oa: ?A = null;
     var p_opt: ?dkern.attn.Partials = null;
-    if (device.naxAvailable()) if (m.dec.attn) |ka| {
+    if (device.naxAvailable() or (dim(w.q, 0) >= 5 and st.n > 0)) if (m.dec.attn) |ka| {
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
         p_opt = try dkern.attn.partials(sc, ka, m, w.q, st.ds[si], w.kv_row, none, st.n, scale);
         if (p_opt) |p| if (m.dec.wo_a) |kw| {
@@ -9302,6 +9342,7 @@ pub fn maxVerifyDrafts(m: *const Dsv41Model) usize {
 /// verifies anyway. An exact verify carries at most `maxVerifyDrafts` drafts, the block's own width, so there a copy
 /// of that many is worth its round (no stage forward, an agreement long enough to be strong).
 pub fn copyBlock(m: *const Dsv41Model) usize {
+    if (m.draft_shard and !exactServes(m)) return @min(m.ds_block, 3);
     return if (exactServes(m)) @min(m.ds_block, maxVerifyDrafts(m) -| 1) else m.ds_block;
 }
 
@@ -9332,10 +9373,32 @@ pub fn fusedStageCosts(base: spec_rounds.Costs, plain_ms: f32) spec_rounds.Costs
     return out;
 }
 
-/// Keep the full suffix match for copy admission, then fit t1 and its continuation in blockFused.
+/// Under sharded TP DSpark drafting, price the sunk stage forward at its realized wall time (`ds_draft_ns`)
+/// when higher than the single-GPU `fused_stage_share` floor so valid tail drafts aren't prematurely discarded.
+pub fn realizedStageCosts(m: *const Dsv41Model, base: spec_rounds.Costs, plain_ms: f32) spec_rounds.Costs {
+    var out = fusedVerifyCosts(base, plain_ms);
+    const floor_ms = fused_stage_share * plain_ms;
+    const draft_ms: f32 = if (m.draft_shard and m.ds_draft_ns > 0)
+        @min(plain_ms, @max(floor_ms, @as(f32, @floatFromInt(m.ds_draft_ns)) / 1e6))
+    else
+        floor_ms;
+    for (out[1..]) |*ms| ms.* += draft_ms;
+    return out;
+}
+
+/// Keep the full suffix match for copy admission, then fit t1 and its continuation in blockFused (or up to
+/// `tp_moe_rows - 1` = 7 drafts on rock-solid `suffix >= 24` context matches under sharded TP DSpark).
 /// Grouped verifies use a separate batched forward with its own row budget.
 pub fn singleCopyDrafts(m: *const Dsv41Model, matched: usize) usize {
     return if (fusedVerify(m)) @min(matched, dkern.max_rows - 1) else matched;
+}
+
+pub fn singleCopyDraftsFor(m: *const Dsv41Model, matched: usize, suffix: u32) usize {
+    if (!fusedVerify(m)) return matched;
+    if (m.draft_shard and suffix >= 24 and m.tp_moe_rows > dkern.max_rows) {
+        return @min(matched, m.tp_moe_rows - 1);
+    }
+    return @min(matched, dkern.max_rows - 1);
 }
 
 test "dsv41 fused verify costs keep a likely continuation past the fourth row" {
@@ -9535,7 +9598,7 @@ pub fn dsparkRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, 
 
 /// `dsparkRound` over a given draft (a copied continuation).
 pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, d: *const DsparkDraft, accepted_cap: usize, stops: []const u32) !DsparkRound {
-    const sync = m.trace == null and m.tp == null and m.pair == null and device.naxAvailable() and mlx.streamIsGpu(m.s);
+    const sync = m.trace == null and m.pair == null and (device.naxAvailable() or device.deviceGeneration().gen >= 15) and mlx.streamIsGpu(m.s);
     // An aborted verify may still have work in flight. Retire its inputs instead of overwriting them.
     errdefer if (sync) {
         for (m.engrams) |*e| e.table.dropUploads();
@@ -12029,6 +12092,7 @@ test "dsv41 bench: one hyper-connection stage as a dependent chain (DSV41_BENCH_
 /// A model with only the hc kernels built, at the release's widths.
 fn hcTestModel(m: *Dsv41Model) !void {
     m.hc_mix_nax_kernel = null;
+    m.hc_mix_simd_kernel = null;
     m.cfg = .{};
     m.cfg.hidden_size = 5120;
     m.cfg.dsv4_hc_mult = 4;

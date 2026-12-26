@@ -16,6 +16,7 @@ const none: A = .{ .ctx = null };
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b.metal");
 pub const HEADER = dsv41.FP8_HEADER ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal") ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");
+pub const SIMD_HEADER: [:0]const u8 = "#define DSV41_SIMD_MAT 1\n" ++ HEADER;
 pub const INS = [_][*:0]const u8{ "qa", "qn", "w_q", "s_q", "w_i", "s_i", "kv", "kvn", "periods", "periods_i", "pos", "z", "eps", "prev_kv", "b_q", "b_i" };
 pub const OUTS = [_][*:0]const u8{ "q", "q_idx", "kv_row", "pre", "post", "comb" };
 
@@ -23,8 +24,16 @@ pub const OUTS = [_][*:0]const u8{ "q", "q_idx", "kv_row", "pre", "post", "comb"
 const K = 1280;
 const KV = 512;
 
+fn activeHeader() [:0]const u8 {
+    return if (device.naxAvailable()) HEADER else SIMD_HEADER;
+}
+
+fn matUnitsAvailable() bool {
+    return device.naxAvailable() or device.deviceGeneration().gen >= 15;
+}
+
 pub fn build() !mlx.mlx_fast_metal_kernel {
-    return dsv41.buildKernel("dsv41_dec_wq_b", &INS, &OUTS, SOURCE, HEADER);
+    return dsv41.buildKernel("dsv41_dec_wq_b", &INS, &OUTS, SOURCE, activeHeader());
 }
 
 pub const Out = struct { q: A, q_idx: ?A, kv_row: A, sa: dsv41.Split };
@@ -33,8 +42,9 @@ pub const Out = struct { q: A, q_idx: ?A, kv_row: A, sa: dsv41.Split };
 /// cores are unknown).
 const SGS = 8;
 
-fn useNax(rows: usize, idx_n: usize) bool {
-    return (if (idx_n == 0) rows >= 4 else rows >= 3) and idx_n % 128 == 0 and device.naxAvailable();
+fn useNax(rows: usize, idx_n: usize, q_bits: u32, i_bits: u32) bool {
+    if (device.naxAvailable()) return (if (idx_n == 0) rows >= 4 else rows >= 3) and idx_n % 128 == 0;
+    return device.deviceGeneration().gen >= 15 and rows >= 6 and idx_n > 0 and idx_n % 128 == 0 and q_bits == 0 and i_bits == 0;
 }
 
 pub fn groups() usize {
@@ -120,7 +130,7 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
         .{ "GS", qfmt.gs },
         .{ "IBITS", ifmt.bits },
         .{ "IGS", ifmt.gs },
-        .{ "NAX", @intFromBool(useNax(rows, idx_n)) },
+        .{ "NAX", @intFromBool(useNax(rows, idx_n, qfmt.bits, ifmt.bits)) },
         .{ "SGS", SGS },
         .{ "G", g },
         .{ "NQ", heads * hd },
@@ -565,9 +575,22 @@ const wq_b_nax = blk: {
     break :blk l;
 };
 
+const wq_b_simd = blk: {
+    var l = wq_b_nax;
+    l.header = SIMD_HEADER;
+    l.min_gen = 15;
+    break :blk l;
+};
+
+fn activeMatLaunch() *const metal.Launch {
+    return if (device.naxAvailable()) &wq_b_nax else &wq_b_simd;
+}
+
 fn addWqb(set: *kc.Set, comptime q: Trunk, comptime idx: Trunk, comptime name: []const u8) !void {
-    inline for (.{ false, true }) |nax| try kit.add(set, Wqb, if (nax) &wq_b_nax else &wq_b_l, .{ .g = 9, .nax = nax, .q = q, .idx = idx }, .{
-        .nax = nax,
+    const has_nax = device.naxAvailable();
+    const mat_l = activeMatLaunch();
+    inline for (.{ false, true }) |nax| try kit.add(set, Wqb, if (nax) mat_l else &wq_b_l, .{ .g = 9, .nax = nax, .q = q, .idx = idx }, .{
+        .nax = nax and has_nax,
         .name = name ++ (if (nax) " (matrix units)" else " (rms, wq_b + rope, indexer q fp4, window row fp8, attention split)"),
         .accum = .f32,
         .depth = depthWqb,
@@ -973,8 +996,8 @@ test "dsv41 dec wq_b: the declared launch is the wrapper's dispatch, with and wi
         const iw = if (ly.idx) |i| i.wq_b else ly.wq_b;
         const args = [_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw.w, iw.s, kv, ly.kv_norm, dsv41.ropeFor(fx.m, 20).fwd, fx.m.rope_yarn.fwd, pos, z, eps, kv, qa, qa };
         const shape = Shape{ .rows = rows, .n = 32768, .k = if (with_idx) 4096 else 0 };
-        const nax = useNax(rows, shape.k);
-        try rig.launch(if (nax) &wq_b_nax else &wq_b_l, Wqb.geometry(.{ .g = 9, .nax = nax }, shape).?, &args);
+        const nax = useNax(rows, shape.k, 0, 0);
+        try rig.launch(if (nax) activeMatLaunch() else &wq_b_l, Wqb.geometry(.{ .g = 9, .nax = nax }, shape).?, &args);
         const declared = try testing.allocator.dupe(u8, rig.outputBytes());
         defer testing.allocator.free(declared);
         var outs: [6]A = undefined;

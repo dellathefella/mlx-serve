@@ -136,9 +136,9 @@ if constexpr (NAX) {
     const threadgroup bfloat* xr = (const threadgroup bfloat*)xs + (live ? fm : 0) * K;
     const uint k0 = f4 * 16 + chunk * 64;
     if (idx && IBITS != 0) {
-      dsv41_nax_affine<IBITS, IGS, K, SPLIT, R>(acc, w_i, (const device bfloat*)s_i, b_i, xr, col + fm, k0, live);
+      dsv41_nax_affine<IBITS, IGS, K, SPLIT, R>(acc, w_i, (const device bfloat*)s_i, b_i, xr, col + fm, k0, live, ushort(lane));
     } else if (!idx && BITS != 0) {
-      dsv41_nax_affine<BITS, GS, K, SPLIT, R>(acc, w_q, (const device bfloat*)s_q, b_q, xr, col + fm, k0, live);
+      dsv41_nax_affine<BITS, GS, K, SPLIT, R>(acc, w_q, (const device bfloat*)s_q, b_q, xr, col + fm, k0, live, ushort(lane));
     } else {
       dsv41_nax_rows rows;
       for (int i = 0; i < 4; ++i) {
@@ -147,7 +147,7 @@ if constexpr (NAX) {
         rows.s[i] = (idx ? (const device uchar*)s_i : (const device uchar*)s_q) + row * (K / 32) + (f4 >> 1) + chunk * 2;
       }
       dsv41_nax_mxfp8<K / (64 * SPLIT), 4 * SPLIT, 2 * SPLIT, 8 * SPLIT, false>(acc, rows, dsv41_nax_head(rows),
-          (const threadgroup uint4*)xs + (live ? fm : 0) * (K / 8) + f4 * 2 + 8 * chunk, live);
+          (const threadgroup uint4*)xs + (live ? fm : 0) * (K / 8) + f4 * 2 + 8 * chunk, live, ushort(lane));
     }
     if (live && chunk == 1) {
       for (int i = 0; i < 8; ++i)

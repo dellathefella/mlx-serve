@@ -631,7 +631,7 @@ test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the l
     try std.testing.expect(m.dec_batch != null);
     const batch = m.dec_batch.?;
     defer m.dec_batch = batch;
-    try std.testing.expectEqual(device.naxAvailable(), batch.attn != null and m.dec.attn != null);
+    try std.testing.expectEqual(@import("attn.zig").matAvailable(), batch.attn != null and m.dec.attn != null);
     // Each state's prompt length. Some end inside the 128-row window and some past it. One is too short for a
     // compressed row, some have fewer than 512 of them, and some have 512 picks at both ratios.
     const lens = [16]usize{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 1, 129, 1050, 90, 520, 1024 };

@@ -703,7 +703,7 @@ fn mergeToday(sc: *Scope, m: *const dsv41.Dsv41Model, p: Partials, sink: A, p0: 
 test "dsv41 dec attn: a five-row verify keeps its five splits in a batch" {
     try testing.expectEqual(@as(?c_int, 5), splitsFor(WINDOW + 512, 5, 64));
     try testing.expectEqual(@as(?c_int, 8), splitsFor(WINDOW + 512, 4, 64));
-    try testing.expectEqual(@as(?c_int, 8), splitsFor(WINDOW + 512, 5, 32));
+    try testing.expectEqual(@as(?c_int, if (device.naxAvailable()) 8 else 5), splitsFor(WINDOW + 512, 5, 32));
 }
 
 test "dsv41 dec attn: every DSpark query sees the same committed window and all five draft keys" {

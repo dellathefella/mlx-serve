@@ -273,37 +273,39 @@ pub const Link = struct {
     // The collectives have CPU kernels only, so every op runs on this thread's CPU stream
     // (streams are thread-local); MLX fences the GPU work they read.
 
+    fn cpuStream() mlx.mlx_stream {
+        const S = struct {
+            threadlocal var stream: ?mlx.mlx_stream = null;
+        };
+        if (S.stream) |cs| return cs;
+        const cs = mlx.mlx_default_cpu_stream_new();
+        S.stream = cs;
+        return cs;
+    }
+
     /// Lazy send of `x` to `dst`; the returned array must be evaluated (or depended on).
     pub fn send(self: *const Link, x: mlx.mlx_array, dst: u32) !mlx.mlx_array {
-        const cs = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_distributed_send(&r, x, @intCast(dst), self.group, cs));
+        try mlx.check(mlx.mlx_distributed_send(&r, x, @intCast(dst), self.group, cpuStream()));
         return r;
     }
 
     pub fn recv(self: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) !mlx.mlx_array {
-        const cs = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_distributed_recv(&r, shape.ptr, shape.len, dtype, @intCast(src), self.group, cs));
+        try mlx.check(mlx.mlx_distributed_recv(&r, shape.ptr, shape.len, dtype, @intCast(src), self.group, cpuStream()));
         return r;
     }
 
     pub fn allSum(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
-        const cs = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_distributed_all_sum(&r, x, self.group, cs));
+        try mlx.check(mlx.mlx_distributed_all_sum(&r, x, self.group, cpuStream()));
         return r;
     }
 
     /// Every rank's `x` stacked on axis 0 in rank order; the shapes must match.
     pub fn allGather(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
-        const cs = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cs);
         var r = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_distributed_all_gather(&r, x, self.group, cs));
+        try mlx.check(mlx.mlx_distributed_all_gather(&r, x, self.group, cpuStream()));
         return r;
     }
 };

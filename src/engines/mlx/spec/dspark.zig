@@ -615,7 +615,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
     const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl));
     if (longest == 0) return null;
-    const n = sizedCopyLen(self, dsv41_mod.singleCopyDrafts(mdl, longest), found.?.suffix, dsv41_mod.fusedVerify(mdl));
+    const n = sizedCopyLen(self, dsv41_mod.singleCopyDraftsFor(mdl, longest, found.?.suffix), found.?.suffix, dsv41_mod.fusedVerify(mdl));
     if (n == 0) return null;
     const ids = try allocator.alloc(u32, n + 1);
     ids[0] = t1;
@@ -720,7 +720,8 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     if (pol.pin_rows > 0) {
         d.len = @min(d.len, pol.pin_rows - 1);
     } else {
-        const costs = stageCosts(dsv41_mod.fusedVerify(mdl), pol.plain.ms);
+        const base = dflash_policy.priorCosts(pol.plain.ms);
+        const costs = if (dsv41_mod.fusedVerify(mdl)) dsv41_mod.realizedStageCosts(mdl, base, pol.plain.ms) else base;
         d.len = dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, tail, &costs);
     }
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).

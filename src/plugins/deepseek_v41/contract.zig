@@ -670,11 +670,18 @@ const HcSplit = struct {
 };
 
 const HcMix = struct {
-    pub const Params = struct { tg: usize = 1024, cols: usize = 6, nax: bool = false };
+    pub const Params = struct { tg: usize = 1024, cols: usize = 6, nax: bool = false, simd: bool = false };
     const R = 4;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or MIX % p.cols != 0) return null;
+        if (p.simd) {
+            if (s.n != DIM or s.k != HC * DIM) return null;
+            const tg = hcf.mix_simd_threads;
+            var g = metal.Geometry{ .grid = .{ ci((s.rows + hcf.mix_simd_rows - 1) / hcf.mix_simd_rows * tg), 1, 1 }, .tg = .{ tg, 1, 1 } };
+            g.out(&.{ ci(s.rows), MIX }, .float32);
+            return g;
+        }
         if (p.nax) {
             if (s.n != DIM or s.k != HC * DIM) return null;
             const tg = hcf.mix_nax_threads;
@@ -1383,6 +1390,7 @@ const HcMixNorm = struct {
         m.cfg.dsv4_hc_sinkhorn_iters = ITERS;
         m.hc_tg = k.p.tg;
         m.hc_mix_nax_kernel = null;
+        m.hc_mix_simd_kernel = null;
         m.hc_mix_kernel = try v41.buildKernel("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         defer _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         m.hc_norm_kernel = try v41.buildKernel("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
@@ -1655,10 +1663,10 @@ const GemvTwin = struct {
 // ── prompt/gate_gemm.zig: the wide router's f32 logits as MLX's fused NAX GEMM over the stored types ──
 
 const GateGemm = struct {
-    pub const Params = struct {};
-    const t = ggemm.tile;
+    pub const Params = struct { simd: bool = false };
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const t = if (p.simd) ggemm.simd_tile else ggemm.tile;
         if (s.rows == 0 or s.n == 0 or s.k == 0 or !ggemm.mlxRegular(@intCast(s.rows), @intCast(s.n), @intCast(s.k))) return null;
         const swz: usize = @as(usize, 1) << @intCast(t.swz);
         const tiles_m = (s.rows + t.bm - 1) / t.bm;
@@ -4387,6 +4395,7 @@ const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOP
 const split_l = launch("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, v41.HC_SPLIT_SOURCE, "", 0, 1024, false);
 const mix_l = launch("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const mix_nax_l = metal.Launch{ .name = "dsv41_hc_mix_nax", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hcf.mix_nax_source, .header = v41.MPP_HEADER, .tg_bytes = 4 * 16 * (MIX + 1) * (hcf.mix_nax_threads / 32), .offline = false, .min_gen = 17 };
+const mix_simd_l = metal.Launch{ .name = "dsv41_hc_mix_simd", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hcf.mix_simd_source, .header = ggemm.simd_header, .tg_bytes = @max(4 * (4 * MIX * 20 + 16 * 8 * 20), 4 * (4 * hcf.mix_simd_rows * MIX + 4 * hcf.mix_simd_rows)), .offline = false, .min_gen = 15 };
 const norm_l = launch("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "", 4 * 32, 1024, true);
 const stage_l = launch("dsv41_hc_stage", hc_stage_ins, &.{ "h_out", "z" }, v41.HC_STAGE_SOURCE, "", 2 * 4 * 32, 1024, true);
 const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "x1" }, v41.HC_STAGE_X_SOURCE, "", 2 * 4 * 32, 1024, true);
@@ -4402,6 +4411,7 @@ const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "co
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
 const expand_norm_into_l = launch("dsv41_hc_expand_norm_into", &.{ "y", "res", "post", "comb", "cpre", "w", "eps", "dst", "after" }, &.{ "h_out", "carrier" }, hcf.expand_norm_source, hcf.expand_norm_into_header, 4 * 32, 1024, true);
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const gate_gemm_simd_l = metal.Launch{ .name = "dsv41_gate_gemm_simd", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.simd_body, .header = ggemm.simd_header, .tg_bytes = 4 * (ggemm.simd_tile.bm + ggemm.simd_tile.bn) * (ggemm.simd_tile.bk + 4), .offline = false, .min_gen = 15 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
@@ -4666,6 +4676,15 @@ pub fn register(set: *kc.Set) !void {
         .ops = 4,
         .out = .f32,
         .tiles = .{ .{ .size = 16 }, .{}, .{} },
+        .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 256, .n = DIM, .k = HC * DIM } },
+    });
+    try kit.add(set, HcMix, &mix_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 hc_mix_simd (M3+ simdgroup_matrix wide mixes)",
+        .accum = .f32,
+        .depth = depthK,
+        .ops = 4,
+        .out = .f32,
+        .tiles = .{ .{ .size = 32 }, .{}, .{} },
         .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 256, .n = DIM, .k = HC * DIM } },
     });
     try kit.add(set, HcNorm, &norm_l, .{}, .{
@@ -5047,6 +5066,7 @@ const Shell = struct {
         m.dense_f32x_kernel = try b("dsv41_dense_f32x", &.{ "x", "w" }, &.{"out"}, v41.DENSE_F32X_SOURCE, "");
         m.route_kernel = try b("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, v41.ROUTE_SOURCE, "");
         m.hc_mix_nax_kernel = null;
+        m.hc_mix_simd_kernel = null;
         m.hc_mix_kernel = try b("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         m.hc_norm_kernel = try b("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
         m.hc_stage_kernel = try b("dsv41_hc_stage", &v41.HC_STAGE_INS, &v41.HC_STAGE_OUTS, v41.HC_STAGE_SOURCE, "");
@@ -5185,6 +5205,14 @@ fn registerStreamed(set: *kc.Set) !void {
         .out = .f32,
         .nax = true,
         .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
+        .served = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } },
+    });
+    try kit.add(set, GateGemm, &gate_gemm_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 gate_gemm_simd (M3+ simdgroup_matrix widening f32 router)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .replaces = "astype f32, MLX's matmul (its regular simdgroup_matrix kernel)",
         .served = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } },
     });
     try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
@@ -5377,6 +5405,11 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], true)).?;
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
+    } else if (@import("../../mlx/device.zig").deviceGeneration().gen >= 15) {
+        const r = try ours(GateGemm, a, &gate_gemm_simd_l, .{ .simd = true }, .{ .rows = 100, .n = 384, .k = 768 });
+        const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], false)).?;
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
     }
     // The flash kernel as the model launches it (`flashLaunch`, grouped).
     if (@import("../../mlx/device.zig").naxAvailable()) inline for (.{ true, false }) |qt| {
@@ -5511,6 +5544,34 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         defer {
             _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_nax_kernel.?);
             m.hc_mix_nax_kernel = null;
+            m.hc_mix_simd_kernel = null;
+        }
+        try Expect.same(r.c, r.bytes, &.{try v41.hcMixWide(&sc, m, r.c.args[0], &hc, r.c.args[4])});
+    }
+    if (hcf.mixSimdDevice()) {
+        const rows = 257;
+        const r = try ours(HcMix, a, &mix_simd_l, .{ .simd = true }, .{ .rows = rows, .n = DIM, .k = HC * DIM });
+        var truth: [rows * MIX]f64 = undefined;
+        var mag: [rows * MIX]f64 = undefined;
+        try r.c.reference(&truth, &mag);
+        var peak: f64 = 0;
+        var worst: f64 = 0;
+        for (truth, 0..) |v, i| {
+            const got = spec.read(.f32, r.bytes, i);
+            try std.testing.expect(std.math.isFinite(got));
+            peak = @max(peak, @abs(v));
+            worst = @max(worst, @abs(v - got));
+        }
+        try std.testing.expect(worst <= 2e-6 * peak);
+        const hc: v41.Hc = .{ .fn_w = r.c.args[1], .scale = r.c.args[2], .base = r.c.args[3] };
+        m.trace = null;
+        m.stream_tap = null;
+        m.ablation = null;
+        m.hc_mix_nax_kernel = null;
+        m.hc_mix_simd_kernel = try v41.buildHcMixSimd();
+        defer {
+            _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_simd_kernel.?);
+            m.hc_mix_simd_kernel = null;
         }
         try Expect.same(r.c, r.bytes, &.{try v41.hcMixWide(&sc, m, r.c.args[0], &hc, r.c.args[4])});
     }

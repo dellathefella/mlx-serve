@@ -24,6 +24,15 @@ const A_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in.metal");
 const EXPAND_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in_expand.metal");
 const B_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in_post.metal");
 const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal");
+const SIMD_HEADER: [:0]const u8 = "#define DSV41_SIMD_MAT 1\n" ++ HEADER;
+
+fn activeHeader() [:0]const u8 {
+    return if (device.naxAvailable()) HEADER else SIMD_HEADER;
+}
+
+fn matUnitsAvailable() bool {
+    return device.naxAvailable() or device.deviceGeneration().gen >= 15;
+}
 
 const A_INS = [_][*:0]const u8{ "oa", "w_q", "scales", "x", "spre", "spost", "scomb", "wo_bias" };
 const EXPAND_INS = [_][*:0]const u8{ "y", "x", "spre", "spost", "scomb" };
@@ -40,7 +49,7 @@ pub const Kernels = struct {
 
 /// All three kernels, built once.
 pub fn build() !Kernels {
-    const a = try dsv41.buildKernel("dsv41_dec_ffn_in", &A_INS, &A_OUTS, A_SOURCE, HEADER);
+    const a = try dsv41.buildKernel("dsv41_dec_ffn_in", &A_INS, &A_OUTS, A_SOURCE, activeHeader());
     errdefer _ = mlx.mlx_fast_metal_kernel_free(a);
     const expand = try dsv41.buildKernel("dsv41_dec_ffn_in_expand", &EXPAND_INS, &A_OUTS, EXPAND_SOURCE, "");
     errdefer _ = mlx.mlx_fast_metal_kernel_free(expand);
@@ -882,6 +891,15 @@ const launch_nax = blk: {
     l.min_gen = 17;
     break :blk l;
 };
+const launch_simd = blk: {
+    var l = launch_nax;
+    l.header = SIMD_HEADER;
+    l.min_gen = 15;
+    break :blk l;
+};
+fn activeMatLaunch() *const metal.Launch {
+    return if (device.naxAvailable()) &launch_nax else &launch_simd;
+}
 const launch_b = metal.Launch{
     .name = "dsv41_dec_ffn_in_post",
     .inputs = &B_INS,
@@ -903,8 +921,10 @@ const launch_b_nax = blk: {
 const nan_rule: spec.Nan = .{ .stated = "classes as float64 gives them; every output within the intervals of its roundings, the picks by the stated rule (a NaN score is picked last, lowest index first)" };
 
 fn addA(set: *kc.Set, comptime q: Trunk, comptime name: []const u8) !void {
-    inline for (.{ false, true }) |nax| try kit.add(set, FfnA, if (nax) &launch_nax else &launch_a, .{ .nax = nax, .q = q }, .{
-        .nax = nax,
+    const has_nax = device.naxAvailable();
+    const mat_l = activeMatLaunch();
+    inline for (.{ false, true }) |nax| try kit.add(set, FfnA, if (nax) mat_l else &launch_a, .{ .nax = nax, .q = q }, .{
+        .nax = nax and has_nax,
         .name = name ++ (if (nax) " (matrix units)" else " (wo_b, expand, collapse)"),
         .accum = .f32,
         .depth = depthA,
@@ -1281,7 +1301,7 @@ test "dsv41 dec ffn_in: the contract's launches write the shipped wrapper's byte
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const nax = useNax(3);
-    var ca = kit.Case(FfnA).init(gpa, if (nax) &launch_nax else &launch_a, .{ .nax = nax });
+    var ca = kit.Case(FfnA).init(gpa, if (nax) activeMatLaunch() else &launch_a, .{ .nax = nax });
     defer ca.deinit();
     try std.testing.expect(try ca.prepare(.{ .rows = 3, .n = 256, .k = 8192 }, .random, 7));
     try ca.run();
