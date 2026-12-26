@@ -15,6 +15,10 @@ pub fn ced() bool {
     return if (env.get(.MLX_SERVE_DSV41_CED)) |v| v[0] != '0' else true;
 }
 
+pub fn tieredKv() bool {
+    return if (env.get(.MLX_SERVE_DSV41_TIERED_KV)) |v| v[0] != '0' else true;
+}
+
 /// Effective tensor-parallel collective sum dtype for a load (`none` on a single box), derived from `dsv41.tpSumAsIs`.
 pub const TpSum = enum(u8) { none, bf16, f32 };
 
@@ -25,10 +29,10 @@ pub fn tpSumFor(tp_size: usize, mode: dsv41.TpSumMode) TpSum {
 
 /// Flash attention and tensor-parallel sum mode depend on the load (pack / group size / rank 0's plan), so their
 /// entries are the modes this load chose rather than raw process env text.
-pub const Resolved = struct { attn_f16: bool, ced: bool, flash_attn: flash_attn.Mode, tp_sum: TpSum };
+pub const Resolved = struct { attn_f16: bool, ced: bool, tiered_kv: bool, flash_attn: flash_attn.Mode, tp_sum: TpSum };
 
 pub fn resolved(flash: flash_attn.Mode, tp_sum: TpSum) Resolved {
-    return .{ .attn_f16 = attnF16(), .ced = ced(), .flash_attn = flash, .tp_sum = tp_sum };
+    return .{ .attn_f16 = attnF16(), .ced = ced(), .tiered_kv = tieredKv(), .flash_attn = flash, .tp_sum = tp_sum };
 }
 
 /// `flash` and `tp_sum` are the modes the model was loaded with: the process-wide settings belong to whichever load ran last.
@@ -61,6 +65,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_DSV41_FLASH_ATTN", .key },
     .{ "MLX_SERVE_DSV41_HEAD8", .same },
     .{ "MLX_SERVE_DSV41_TRUNK_BITS", .key },
+    .{ "MLX_SERVE_DSV41_TIERED_KV", .key },
     .{ "MLX_SERVE_DSV41_EXACT", .key },
     .{ "MLX_SERVE_DSV41_ENGRAM_LRU_MB", .same },
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
@@ -138,7 +143,7 @@ test "dsv41 numerics: the key follows each lever and the load modes it is given,
     try testing.expectEqual(TpSum.bf16, tpSumFor(4, .auto));
     try testing.expectEqual(TpSum.f32, tpSumFor(4, .f32));
 
-    inline for (.{ .{ .MLX_SERVE_DSV41_ATTN_F16, "0" }, .{ .MLX_SERVE_DSV41_CED, "0" } }) |lever| {
+    inline for (.{ .{ .MLX_SERVE_DSV41_ATTN_F16, "0" }, .{ .MLX_SERVE_DSV41_CED, "0" }, .{ .MLX_SERVE_DSV41_TIERED_KV, "0" } }) |lever| {
         const saved = env.override(lever[0], lever[1]);
         defer saved.restore();
         try testing.expect(base != key(.off, .none, 0));

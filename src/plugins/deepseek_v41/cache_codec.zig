@@ -5,6 +5,10 @@ const mlx = @import("../../mlx/ffi.zig");
 
 pub const max_header = 64 * 1024;
 pub const max_tensors = 512;
+pub const lower_o1_cap: usize = 4096;
+pub const lower_o1_step: usize = 512;
+pub const comp_packed_width: usize = 72;
+pub const idx_packed_width: usize = 17;
 const fixed_bytes = 48;
 const spec_bytes = 56;
 const magic = "DV41A001";
@@ -21,6 +25,8 @@ pub const Layout = struct {
     index_sources: u64,
     ratios: [64]u8 = @splat(0),
     engram: bool,
+    fp4_packed: bool = false,
+    lower_o1_split: u8 = 0,
     settings: u64,
 
     pub fn source(self: Layout, i: usize) bool {
@@ -29,6 +35,13 @@ pub const Layout = struct {
 
     pub fn owner(self: Layout, i: usize) bool {
         return self.source(i) and self.index_sources & (@as(u64, 1) << @intCast(i)) != 0;
+    }
+
+    pub fn expectedUsed(self: Layout, i: usize, n: usize) usize {
+        const raw = n / self.ratios[i];
+        const lower = i < self.lower_o1_split and self.source(i) and self.owner(i);
+        if (!lower or raw <= lower_o1_cap) return raw;
+        return raw - ((raw - lower_o1_cap) / lower_o1_step) * lower_o1_step;
     }
 
     fn validate(self: Layout) !void {
@@ -117,7 +130,7 @@ pub const Plan = struct {
         const l = self.layout;
         try self.add(.{ .kind = .win, .layer = i, .rows = l.ring, .width = l.width, .dtype = l.dtype });
         if (!l.source(i)) return;
-        const used = self.n / l.ratios[i];
+        const used = l.expectedUsed(i, self.n);
         try self.row(.comp, i, used, l.width);
         if (l.owner(i)) try self.row(.index, i, used, l.index_width);
         const pending = self.n % l.ratios[i];
@@ -127,10 +140,24 @@ pub const Plan = struct {
     }
 
     fn row(self: *Plan, kind: Kind, i: usize, used: usize, width: usize) !void {
-        const spec: Spec = .{ .kind = kind, .layer = i, .rows = used, .width = width, .dtype = self.layout.dtype };
-        if (used > 0) try self.add(spec);
+        const l = self.layout;
+        const packed_w: ?usize = if (l.fp4_packed and l.dtype == .bfloat16) switch (kind) {
+            .comp => if (width == 512) @as(usize, comp_packed_width) else null,
+            .index => if (width == 128) @as(usize, idx_packed_width) else null,
+            else => null,
+        } else null;
+        const spec: Spec = if (packed_w) |pw|
+            .{ .kind = kind, .layer = i, .rows = used, .width = pw, .dtype = .uint32 }
+        else
+            .{ .kind = kind, .layer = i, .rows = used, .width = width, .dtype = l.dtype };
+        if (used > 0) {
+            if (self.len == max_tensors) return error.Dsv41CacheGeometry;
+            self.loaded = try checkedAdd(self.loaded, try spec.bytes());
+            self.items[self.len] = spec;
+            self.len += 1;
+        }
         const cap = try rowCapacity(used, try std.math.add(usize, used, 1));
-        self.destination = try checkedAdd(self.destination, try checkedMul(try checkedMul(cap - used, width), try itemBytes(spec.dtype)));
+        self.destination = try checkedAdd(self.destination, try checkedMul(try checkedMul(cap, width), try itemBytes(l.dtype)));
     }
 
     fn add(self: *Plan, spec: Spec) !void {
@@ -291,4 +318,42 @@ test "codec peak includes all inputs, padded destinations, scratch and host stor
     try testing.expectEqual(@as(usize, 100), try rowCapacity(80, 81));
     try testing.expectError(error.Dsv41CacheGeometry, rowCapacity(std.math.maxInt(usize), 1));
     try testing.expectError(error.Dsv41CacheGeometry, rowCapacity(0, @as(usize, std.math.maxInt(c_int)) + 1));
+}
+
+test "codec tiered_kv FP4 packing and Lower-O(1) bound loaded bytes while billing full destination buffers" {
+    var l: Layout = .{
+        .layers = 4,
+        .stages = 0,
+        .ring = 144,
+        .width = 512,
+        .index_width = 128,
+        .hidden_width = 5120,
+        .dtype = .bfloat16,
+        .kv_sources = (1 << 1) | (1 << 3),
+        .index_sources = (1 << 1) | (1 << 3),
+        .engram = false,
+        .fp4_packed = true,
+        .lower_o1_split = 2,
+        .settings = 777,
+    };
+    l.ratios[1] = 2;
+    l.ratios[3] = 1;
+    const raw_l = blk: {
+        var c = l;
+        c.fp4_packed = false;
+        c.lower_o1_split = 0;
+        break :blk c;
+    };
+    const n: usize = 20_000;
+    const p_tiered = try Plan.init(l, n, 0);
+    const p_raw = try Plan.init(raw_l, n, 0);
+    try testing.expectEqual(@as(usize, 4368), l.expectedUsed(1, n));
+    try testing.expectEqual(@as(usize, 20_000), l.expectedUsed(3, n));
+    try testing.expect(p_tiered.loaded * 4 < p_raw.loaded);
+    var buf: [max_header]u8 = undefined;
+    const bytes = try p_tiered.encode(&buf);
+    const decoded = try Plan.decode(l, bytes);
+    try testing.expectEqual(p_tiered.loaded, decoded.loaded);
+    try testing.expectEqual(p_tiered.destination, decoded.destination);
+    try testing.expectError(error.Dsv41CacheHeader, Plan.decode(raw_l, bytes));
 }
