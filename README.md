@@ -1,8 +1,10 @@
 ![MLX-Serve, a local LLM and media server for Apple Silicon](website/assets/mlx-serve-header.jpg)
 
-# MLX-Serve
+# MLX-Serve (`mlx-serve-ultra`)
 
 Run open models on your Mac: chat, coding agents, images, video, music, speech and 3D. One native app and one local server that speaks the OpenAI, Anthropic and Ollama APIs. It runs offline, needs no Python and no account, and it's MIT licensed.
+
+> **M3 Ultra & Dual-Mac TB5 RDMA Fork (`mlx-serve-ultra`):** This repository (`dellathefella/mlx-serve-ultra`) carries dedicated Apple Gen 15 (`simdgroup_matrix`) Metal kernels, a 2-half overlapped `TP=2` Thunderbolt 5 RDMA prefill pipeline (**`1,640.2 tok/s` cold prefill = `98.4%` of physical GPU silicon ceiling**, **`88–100+ tok/s` lossless `DeepSeek-V4.1-Flash` decode**), and **zero-SSD chunked Valkey + TieredKV FP4 prefix caching** (`35K–48K+ tok/s` warm restores up to `1M` tokens). See **[docs/m3-ultra.md](docs/m3-ultra.md)** for architecture details, roofline benchmarks, and cluster setup.
 
 [![Release](https://img.shields.io/github/v/release/ddalcu/mlx-serve?style=flat-square&color=0071e3)](https://github.com/ddalcu/mlx-serve/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/ddalcu/mlx-serve/total?style=flat-square&color=30d158)](https://github.com/ddalcu/mlx-serve/releases)
@@ -83,6 +85,7 @@ The app suggests a first model for your Mac's memory:
 | 96 GB and up | Qwen3.8-Flash-Next (125B, about 6B active per token) |
 | 128 GB | Also GLM-5.3-Flash and DeepSeek-V4.1-Flash, their experts streamed from the SSD |
 | 256 GB | Also GLM-5.3-Flash in memory (NVIDIA's FP4 pack) |
+| 512 GB (`2× M3 Ultra` TB5 RDMA) | Lossless DeepSeek-V4.1-Flash (`~280 GB`) fully in memory (`88–100+ tok/s` decode, `1,640 tok/s` cold prefill; [M3 Ultra guide](docs/m3-ultra.md)) |
 
 Thousands more run too: any MLX model with a supported architecture, and any GGUF. The [tier list](https://mlxserve.com/llm-tier-list/) ranks the popular ones, and [docs/models.md](docs/models.md) lists every architecture.
 
@@ -109,6 +112,7 @@ On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. E
 - [The Mac app](docs/app.md), with the media tour
 - [Supported models](docs/models.md)
 - Write a plugin without rebuilding the server: [model](docs/plugin-model.md), [media](docs/plugin-media.md), [quant](docs/plugin-quant.md), [engine](docs/plugin-engine.md)
+- [M3 Ultra & Dual-Mac TB5 RDMA optimizations](docs/m3-ultra.md): Gen 15 `simdgroup_matrix` kernels, `TP=2` RDMA pipeline, and zero-SSD Valkey TieredKV FP4
 - [Performance and tuning](docs/performance.md)
 - [Building from source](docs/building.md) and [NVIDIA GPUs](docs/CUDA.md)
 - [FAQ](docs/faq.md) and the [changelog](CHANGELOG.md)

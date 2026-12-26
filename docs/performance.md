@@ -60,6 +60,20 @@ Qwen3.8-27B on an M5 Ultra: prefill +27% at 4-bit (1,934 → 2,463 tok/s) and +3
 
 The same pack with no drafter bound prefills in full precision. When you A/B a drafter, compare prompt numerics with `int8_prefill: false` on both arms; speculation itself is exact. A load with the int8 prefill keeps its SSD prompt cache under its own root. When the route runs, the server logs `[lane] int8 prefill engaged` once.
 
+## Apple M3 Ultra (Gen 15) & `TP=2` TB5 RDMA (`mlx-serve-ultra`)
+
+On Apple Gen 15 GPUs (M3 Ultra 80-core, which execute `8×8` `simdgroup_matrix` ops on the shared FP32 shader pipeline at `18.02 TFLOPS` sustained per GPU rather than M5 NAX neural accelerators), `mlx-serve-ultra` engages dedicated Gen 15 Metal paths and `TP=2` Thunderbolt 5 RDMA pipelining for lossless `DeepSeek-V4.1-Flash-1214` (`~280 GB` across `2× 256 GB` M3 Ultra nodes):
+
+- **Gen 15 `simdgroup_matrix` & 1-launch MoE permute kernels:** `idx_simd_wide` / `dec_idx_score_simd` (`18.27 TFLOPS` Lightning Indexer), `hc_mix_simd` + asymmetric HC norm/expand fusion, `dec_attn_simd` / `attn_qk_simd` / `attn_pv64_simd`, `MIX_FIRST` staged `in_proj`, and 1-launch `O(N)` `moe_perm` (replacing the second `49,152`-element GPU radix `argsort`).
+- **2-half overlapped `TP=2` RDMA prefill (`wideLayer`):** Splits `L >= 4,096` chunks into two `4,096`-row halves (cutting RDMA `allSum` barriers from `180 → 80` per 20-layer 8K CED encoder chunk), commits pure `cpuStream()` `allSum` nodes ahead of GPU `hcExpand` consumers so `MTLCommandQueue` never stalls on RDMA barriers, and reuses single-dequantized shared-expert weights across halves.
+- **Zero-SSD chunked Valkey + TieredKV FP4 (`--prefix-cache-valkey`, `--prefix-cache-disk off`):** Compresses `142.4K`-token MLA + indexer snapshots to `62.65 MB` per rank (`~380` `142K` sessions per `24 GB` L1 RAM), chunks multi-hundred-MB snapshots up to `1M` tokens into Valkey over RESP2, and restores `142K` contexts over LAN at **`35,000–48,000+ tok/s` (`~3 s`)** with zero internal NVMe writes.
+
+Live `2× M3 Ultra` (`512 GB`, `TP=2` over `rdma_en4+rdma_en5`, lossless `DeepSeek-V4.1-Flash-1214`):
+- **Cold prefill:** **`1,612.7 tok/s`** at `16.3K`, **`1,638.3 tok/s`** at `71.6K`, and **`1,640.2 tok/s`** at `142.4K` (**`4.95 s` / 8K chunk = `98.4%` of the single-GPU zero-network physical ALU ceiling**).
+- **Decode:** **`84.3–89.2 tok/s`** standard (`88.4 tok/s` at `142.4K`) and **`100.0 tok/s` sustained** (`145 tok/s` bursts) on `17.8K` code-edit/refactor loops (`--pld --dspark`).
+
+Full kernel inventory, roofline math, and production cluster flags are in **[docs/m3-ultra.md](m3-ultra.md)**.
+
 ## Tuning
 
 The defaults are already the fast path. **If you have plenty of RAM, the fastest configuration is the one you get out of the box.** Every speed-relevant knob is a memory-for-speed trade in one direction or the other.
@@ -70,7 +84,9 @@ The defaults are already the fast path. **If you have plenty of RAM, the fastest
 | **PLD** (`--pld`) | on | Large wins on agent loops, code editing and RAG. Auto-gates itself off on novel prose. | Leave on. `--no-pld` only for apples-to-apples benchmarks. |
 | **Sampling** (`temperature` / `top_p` / `top_k`) | model defaults | Full sampling costs **~6% decode** vs greedy. | Temp 0 for benchmarks; keep sampling for chat quality. |
 | **Continuous batching** (`--max-concurrent`) | 1 | ~1.6× *total* throughput at 4-way on dense models, at some per-request latency cost. | …several clients share the server. |
+| **Prefill / decode share** (`--prefill-decode-share`) | `0.25` | Reserves wall-time share for active decode streams across `1,024`-token prefill chunk boundaries (also configurable in macOS Settings). | …multiple developers or subagents share the server and cold prefills shouldn't freeze active streams. |
 | **Prefix cache** (`--prefix-cache-entries/-mem`) | on | Repeated system prompts and multi-turn chats skip re-prefill. | Leave on. Cap entries on RAM-tight Macs (the app does this automatically). |
+| **Remote Valkey prefix cache** (`--prefix-cache-valkey`) | off | Persists and shares L2 prefix snapshots (chunked up to `1M` tokens; `35K–48K+ tok/s` LAN restore with TieredKV FP4) so `--prefix-cache-disk off` avoids internal NVMe SSD wear. | …running an M3 Ultra server/cluster with a LAN Valkey instance. |
 | **Native MTP** (auto when the checkpoint ships a sidecar) | on | Large gains on code and coding-agent loops. | Leave on. `--no-mtp` for benchmarks; per-request `enable_mtp` opts MoE trunks in. |
 | **Drafter** (`--drafter`) | auto in the app | Big gains on Gemma 4 dense code-edit loops (+52% on E4B code, 117 → 178 tok/s). The app downloads and pairs the drafter with dense Gemma 4 models by itself; on the CLI it stays opt-in. | Leave on. The Settings toggle turns auto-pairing off. |
 | **Fast decode for bf16-attention models** (`--no-decode-attn-quant` to disable) | on | Serves dense bf16 attention weights through a decode-only quantized copy: −23% per-token time on models that ship bf16 attention (poolside Laguna). Prefill keeps the dense weights. Can vary output wording slightly on those models; quantized checkpoints are unaffected. | …you want output on such a model to match the fully dense path byte for byte. |
