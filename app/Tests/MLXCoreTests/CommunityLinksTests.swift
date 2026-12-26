@@ -36,8 +36,8 @@ final class CommunityLinksTests: XCTestCase {
 
     func testDestinationsAreTheOnesWeAdvertise() {
         let byId = Dictionary(uniqueKeysWithValues: CommunityLinks.all.map { ($0.id, $0.url.absoluteString) })
-        XCTAssertEqual(byId["releases"], "https://github.com/ddalcu/mlx-serve/releases")
-        XCTAssertEqual(byId["star"], "https://github.com/ddalcu/mlx-serve")
+        XCTAssertEqual(byId["releases"], "https://github.com/dellathefella/mlx-serve-ultra/releases")
+        XCTAssertEqual(byId["star"], "https://github.com/dellathefella/mlx-serve-ultra")
         XCTAssertEqual(byId["x"], "https://x.com/ddalcu")
     }
 

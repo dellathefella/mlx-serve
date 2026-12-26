@@ -15,6 +15,9 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(UpdateChecker.parseCalVer("v26.7.1"), [26, 7, 1])
         XCTAssertEqual(UpdateChecker.parseCalVer("26.7.1"), [26, 7, 1])
         XCTAssertEqual(UpdateChecker.parseCalVer("v26.12.30"), [26, 12, 30])
+        XCTAssertEqual(UpdateChecker.parseCalVer("v26.12.6-ultra"), [26, 12, 6, 0])
+        XCTAssertEqual(UpdateChecker.parseCalVer("26.12.6-ultra.1"), [26, 12, 6, 1])
+        XCTAssertEqual(UpdateChecker.parseCalVer("v26.12.6-ultra.2"), [26, 12, 6, 2])
     }
 
     func testParseCalVerRejectsMalformed() {
@@ -22,7 +25,20 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertNil(UpdateChecker.parseCalVer("v"))
         XCTAssertNil(UpdateChecker.parseCalVer("latest"))
         XCTAssertNil(UpdateChecker.parseCalVer("v26.7.1-beta"))
+        XCTAssertNil(UpdateChecker.parseCalVer("v26.12.6-ultra."))
+        XCTAssertNil(UpdateChecker.parseCalVer("v26.12.6-ultra.1.2"))
+        XCTAssertNil(UpdateChecker.parseCalVer("v26.12.6-ultra-beta"))
         XCTAssertNil(UpdateChecker.parseCalVer("26..1"))
+    }
+
+    func testUltraVersionOrdering() {
+        XCTAssertEqual(UpdateChecker.repo, "dellathefella/mlx-serve-ultra")
+        XCTAssertTrue(UpdateChecker.isNewer("v26.12.6-ultra.2", than: "26.12.6-ultra.1"))
+        XCTAssertTrue(UpdateChecker.isNewer("v26.12.7-ultra", than: "26.12.6-ultra.1"))
+        XCTAssertFalse(UpdateChecker.isNewer("v26.12.6-ultra.1", than: "26.12.6-ultra.1"))
+        XCTAssertFalse(UpdateChecker.isNewer("v26.12.6-ultra", than: "26.12.6-ultra.1"))
+        XCTAssertTrue(UpdateChecker.isNewer("v26.12.7-ultra-pre-release.1", than: "26.12.6-ultra.1", includePrereleases: true))
+        XCTAssertTrue(UpdateChecker.isNewer("v26.12.7-ultra", than: "26.12.7-ultra-pre-release.1"))
     }
 
     // MARK: - Version comparison
@@ -86,22 +102,24 @@ final class UpdateCheckerTests: XCTestCase {
 
     private func releaseJSON(
         tag: String = "v26.9.0",
+        repo: String = "dellathefella/mlx-serve-ultra",
         draft: Bool = false,
         prerelease: Bool = false,
-        assets: [(name: String, url: String)] = [
-            ("mlx-serve-bin-macos-arm64.tar.gz",
-             "https://github.com/ddalcu/mlx-serve/releases/download/v26.9.0/mlx-serve-bin-macos-arm64.tar.gz"),
-            ("MLX-Serve.dmg",
-             "https://github.com/ddalcu/mlx-serve/releases/download/v26.9.0/MLX-Serve.dmg"),
-        ]
+        assets: [(name: String, url: String)]? = nil
     ) -> Data {
-        let assetJSON = assets
+        let resolvedAssets = assets ?? [
+            ("mlx-serve-bin-macos-arm64.tar.gz",
+             "https://github.com/\(repo)/releases/download/\(tag)/mlx-serve-bin-macos-arm64.tar.gz"),
+            ("MLX-Serve.dmg",
+             "https://github.com/\(repo)/releases/download/\(tag)/MLX-Serve.dmg"),
+        ]
+        let assetJSON = resolvedAssets
             .map { #"{"name":"\#($0.name)","browser_download_url":"\#($0.url)","size":1234}"# }
             .joined(separator: ",")
         return Data("""
         {
-          "url": "https://api.github.com/repos/ddalcu/mlx-serve/releases/246",
-          "html_url": "https://github.com/ddalcu/mlx-serve/releases/tag/\(tag)",
+          "url": "https://api.github.com/repos/\(repo)/releases/246",
+          "html_url": "https://github.com/\(repo)/releases/tag/\(tag)",
           "tag_name": "\(tag)",
           "name": "mlx-serve \(tag)",
           "draft": \(draft),
@@ -118,10 +136,15 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(update.version, "26.9.0")
         XCTAssertEqual(update.tagName, "v26.9.0")
         XCTAssertEqual(update.dmgURL.absoluteString,
-                       "https://github.com/ddalcu/mlx-serve/releases/download/v26.9.0/MLX-Serve.dmg")
+                       "https://github.com/dellathefella/mlx-serve-ultra/releases/download/v26.9.0/MLX-Serve.dmg")
         XCTAssertEqual(update.releasePageURL?.absoluteString,
-                       "https://github.com/ddalcu/mlx-serve/releases/tag/v26.9.0")
+                       "https://github.com/dellathefella/mlx-serve-ultra/releases/tag/v26.9.0")
         XCTAssertTrue(update.releaseNotes.contains("headline"))
+    }
+
+    func testFindUpdateRejectsUpstreamRepoReleases() {
+        let upstream = releaseJSON(tag: "v99.1.0", repo: "ddalcu/mlx-serve")
+        XCTAssertNil(UpdateChecker.findUpdate(inReleaseJSON: upstream, currentVersion: "26.12.6-ultra.1"))
     }
 
     /// The release carries two assets (CLI tarball + app DMG) — the updater
@@ -343,6 +366,19 @@ final class UpdateCheckerTests: XCTestCase {
         try await withStubbedRelease(status: 503, body: Data()) {
             await UpdateChecker().check()
             XCTAssertNil(UserDefaults.standard.object(forKey: UpdateChecker.lastCheckKey))
+        }
+    }
+
+    /// Before the first GitHub release is published on the fork, `/releases/latest`
+    /// returns 404 — user-initiated checks must report `.upToDate`, not a failure.
+    @MainActor
+    func testNoPublishedReleasesYetTreats404AsUpToDate() async throws {
+        try await withStubbedRelease(status: 404, body: Data(#"{"message":"Not Found"}"#.utf8)) {
+            let checker = UpdateChecker()
+            let found = await checker.check(userInitiated: true)
+            XCTAssertNil(found)
+            XCTAssertEqual(checker.phase, .upToDate)
+            XCTAssertNotNil(UserDefaults.standard.object(forKey: UpdateChecker.lastCheckKey))
         }
     }
 

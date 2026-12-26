@@ -23,7 +23,7 @@ struct AppUpdate: Equatable {
 /// `UpdateCheckerTests`; only the fetch/mount/swap plumbing is live-only.
 @MainActor
 final class UpdateChecker: ObservableObject {
-    nonisolated static let repo = "ddalcu/mlx-serve"
+    nonisolated static let repo = "dellathefella/mlx-serve-ultra"
     nonisolated static let latestReleaseURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
     /// Newest first; the beta channel reads this because `releases/latest` skips pre-releases.
     nonisolated static let releasesURL = URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=20")!
@@ -36,8 +36,8 @@ final class UpdateChecker: ObservableObject {
     /// this mirror only surfaces it in Settings ▸ Updates. Documented duplication.
     nonisolated static let bundledLlamaTag = "b10034"
     nonisolated static let autoCheckInterval: TimeInterval = 24 * 3600
-    nonisolated static let lastCheckKey = "lastUpdateCheckAt"
-    nonisolated static let lastReleaseKey = "lastUpdateRelease"
+    nonisolated static let lastCheckKey = "ultraLastUpdateCheckAt"
+    nonisolated static let lastReleaseKey = "ultraLastUpdateRelease"
     nonisolated static let autoCheckEnabledKey = "autoCheckUpdates"
     nonisolated static let includePrereleasesKey = "updateIncludePrereleases"
 
@@ -116,13 +116,9 @@ final class UpdateChecker: ObservableObject {
 
     // MARK: - Pure logic (unit-tested)
 
-    /// "v26.7.1" / "26.7.1" → [26, 7, 1]. Strictly numeric dot components —
-    /// anything else ("latest", "v26.7.1-beta") is nil so a surprising tag can
-    /// never announce an update.
-    nonisolated static func parseCalVer(_ s: String) -> [Int]? {
-        let bare = s.hasPrefix("v") ? String(s.dropFirst()) : s
-        guard !bare.isEmpty else { return nil }
-        let parts = bare.split(separator: ".", omittingEmptySubsequences: false)
+    private nonisolated static func parseNumericParts(_ s: String) -> [Int]? {
+        guard !s.isEmpty else { return nil }
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
         var out: [Int] = []
         for part in parts {
             guard !part.isEmpty, part.allSatisfy(\.isNumber), let n = Int(part) else { return nil }
@@ -131,27 +127,58 @@ final class UpdateChecker: ObservableObject {
         return out
     }
 
-    /// A LOCAL version may carry a pre-release suffix (`26.8.10-pre-release`,
-    /// cut so the plain number stays free for the real release). It parses to
-    /// the same numbers with a `-1` tail, which sorts BELOW the bare version
-    /// after zero-padding — so someone running the pre-release IS offered
-    /// v26.8.10 when it ships. Deliberately local-only: `parseCalVer` stays
-    /// strict for remote tags, where a surprising suffix must never announce
-    /// an update.
+    /// "v26.7.1" / "26.7.1" → [26, 7, 1]; "v26.12.6-ultra" → [26, 12, 6, 0];
+    /// "v26.12.6-ultra.1" → [26, 12, 6, 1]. Strictly numeric dot components
+    /// (plus the optional `-ultra` / `-ultra.<N>` fork flavor) — anything else
+    /// ("latest", "v26.7.1-beta") is nil so a surprising tag never announces an update.
+    nonisolated static func parseCalVer(_ s: String) -> [Int]? {
+        let bare = s.hasPrefix("v") ? String(s.dropFirst()) : s
+        guard !bare.isEmpty else { return nil }
+        if let range = bare.range(of: "-ultra") {
+            guard var base = parseNumericParts(String(bare[bare.startIndex..<range.lowerBound])),
+                  base.count == 3 else { return nil }
+            let suffix = bare[range.upperBound...]
+            if suffix.isEmpty {
+                base.append(0)
+                return base
+            }
+            guard suffix.hasPrefix("."),
+                  let rev = parseNumericParts(String(suffix.dropFirst())),
+                  rev.count == 1 else { return nil }
+            base.append(rev[0])
+            return base
+        }
+        return parseNumericParts(bare)
+    }
+
+    /// A LOCAL version may carry a pre-release suffix (`26.8.10-pre-release` or
+    /// `26.12.7-ultra-pre-release.1`, cut so the release number stays free for
+    /// the real release). Full `-ultra` releases return directly from `parseCalVer`;
+    /// pre-releases normalize to 4 base slots + `-1`, sorting below the real release.
     nonisolated static func parseLocalCalVer(_ s: String) -> [Int]? {
-        guard let dash = s.firstIndex(of: "-") else { return parseCalVer(s) }
-        guard var v = parseCalVer(String(s[s.startIndex..<dash])) else { return nil }
+        if let v = parseCalVer(s) { return v }
+        if let range = s.range(of: "-pre-release") {
+            guard var v = parseCalVer(String(s[s.startIndex..<range.lowerBound])) else { return nil }
+            while v.count < 4 { v.append(0) }
+            v.append(-1)
+            return v
+        }
+        guard let dash = s.firstIndex(of: "-"),
+              var v = parseCalVer(String(s[s.startIndex..<dash])) else { return nil }
+        while v.count < 4 { v.append(0) }
         v.append(-1)
         return v
     }
 
-    /// The release flow's pre-release tag, `vX.Y.Z-pre-release.N`, as `[X, Y, Z, -1, N]`:
-    /// below vX.Y.Z, above the previous release, ordered by N. Any other suffix is nil.
+    /// The release flow's pre-release tag, `vX.Y.Z[-ultra[.U]]-pre-release.N`, as
+    /// `[X, Y, Z, U, -1, N]`: below the matching release, above the previous release,
+    /// ordered by N. Any other suffix is nil.
     nonisolated static func parsePreRelease(_ s: String) -> [Int]? {
         let marker = "-pre-release."
         guard let range = s.range(of: marker),
               var v = parseCalVer(String(s[s.startIndex..<range.lowerBound])),
-              let n = parseCalVer(String(s[range.upperBound...])), n.count == 1 else { return nil }
+              let n = parseNumericParts(String(s[range.upperBound...])), n.count == 1 else { return nil }
+        while v.count < 4 { v.append(0) }
         v += [-1, n[0]]
         return v
     }
@@ -202,14 +229,31 @@ final class UpdateChecker: ObservableObject {
         return best
     }
 
+    /// Rejects GitHub release or asset URLs that belong to another repository
+    /// (such as upstream `ddalcu/mlx-serve`), while allowing `Self.repo` and
+    /// non-GitHub test fixture URLs.
+    nonisolated static func isAllowedReleaseURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return true }
+        let expectedPath = "/\(repo.lowercased())/"
+        if host == "github.com" {
+            return url.path.lowercased().hasPrefix(expectedPath)
+        }
+        if host == "api.github.com" {
+            return url.path.lowercased().hasPrefix("/repos\(expectedPath)")
+        }
+        return true
+    }
+
     private nonisolated static func update(from release: Release, currentVersion: String,
                                            includePrereleases: Bool) -> AppUpdate? {
         if release.draft == true || (release.prerelease == true && !includePrereleases) { return nil }
+        if let page = release.html_url.flatMap(URL.init(string:)), !isAllowedReleaseURL(page) { return nil }
         guard isNewer(release.tag_name, than: currentVersion, includePrereleases: includePrereleases) else { return nil }
         let assets = release.assets ?? []
         guard let asset = assets.first(where: { $0.name == preferredAssetName })
             ?? assets.first(where: { $0.name.hasSuffix(".dmg") }),
-            let dmgURL = URL(string: asset.browser_download_url)
+            let dmgURL = URL(string: asset.browser_download_url),
+            isAllowedReleaseURL(dmgURL)
         else { return nil }
         let version = release.tag_name.hasPrefix("v")
             ? String(release.tag_name.dropFirst()) : release.tag_name
@@ -304,6 +348,15 @@ final class UpdateChecker: ObservableObject {
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                // GitHub returns 404 on `/releases/latest` when the repository has no
+                // published releases yet — treat that as up-to-date rather than a failure.
+                if http.statusCode == 404, !beta {
+                    UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
+                    UserDefaults.standard.removeObject(forKey: Self.lastReleaseKey)
+                    available = nil
+                    phase = userInitiated ? .upToDate : .idle
+                    return nil
+                }
                 throw UpdateError.badStatus(http.statusCode)
             }
             // Only an answer closes the daily throttle: offline at login must retry at the next tick.

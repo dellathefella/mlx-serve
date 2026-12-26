@@ -1160,7 +1160,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         if (parsed.no_start or !tryStartApp(allocator, io)) {
             log.err("no mlx-serve server at {s}.\n", .{base_url});
             log.err("start one first:  mlx-serve serve   (or: mlx-serve run <model>)\n", .{});
-            log.err("or install the MLX-Serve app: https://github.com/ddalcu/mlx-serve/releases\n", .{});
+            log.err("or install the MLX-Serve app: https://github.com/dellathefella/mlx-serve-ultra/releases\n", .{});
             std.process.exit(1);
         }
         log.info("starting the MLX-Serve app…\n", .{});

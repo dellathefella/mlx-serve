@@ -1,11 +1,11 @@
 cask "mlx-serve" do
-  version "26.12.6"
+  version "26.12.6-ultra.1"
   sha256 "ad900f56de7171f4057229b9e42d323323123a042028c7fcb303fab56dde278c"
 
-  url "https://github.com/ddalcu/mlx-serve/releases/download/v#{version}/MLX-Serve.dmg"
+  url "https://github.com/dellathefella/mlx-serve-ultra/releases/download/v#{version}/MLX-Serve.dmg"
   name "MLX-Serve"
   desc "Native LLM server with OpenAI and Anthropic compatible APIs"
-  homepage "https://github.com/ddalcu/mlx-serve"
+  homepage "https://github.com/dellathefella/mlx-serve-ultra"
 
   livecheck do
     url :url

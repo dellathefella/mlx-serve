@@ -107,9 +107,9 @@ enum PluginCatalog {
         return compare(r.version, entry.version) == .orderedAscending ? .updateAvailable(installed: r.version) : .installed
     }
 
-    /// Numeric dot-separated compare (`26.11.1` vs `26.9`); a missing part is 0, a non-number part is 0.
+    /// Numeric dot-separated compare (`26.11.1` vs `26.9`, `26.12.6-ultra.1`); a missing part is 0, a non-number part is 0.
     static func compare(_ a: String, _ b: String) -> ComparisonResult {
-        func parts(_ s: String) -> [Int] { s.split(separator: ".").map { Int($0.filter(\.isNumber)) ?? 0 } }
+        func parts(_ s: String) -> [Int] { s.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 } }
         let (x, y) = (parts(a), parts(b))
         for i in 0..<max(x.count, y.count) {
             let (p, q) = (i < x.count ? x[i] : 0, i < y.count ? y[i] : 0)
@@ -139,9 +139,9 @@ enum PluginCatalog {
         return version == running ? dir : nil
     }
 
-    /// The running release's kit asset, or nil for a version no release carries (a release is digits and dots).
+    /// The running release's kit asset, or nil for a version no release carries (a CalVer or `-ultra` release).
     static func kitURL(version: String) -> URL? {
-        guard !version.isEmpty, version.allSatisfy({ $0.isNumber || $0 == "." }) else { return nil }
+        guard !version.hasPrefix("v"), UpdateChecker.parseCalVer(version) != nil else { return nil }
         return URL(string: "https://github.com/\(UpdateChecker.repo)/releases/download/v\(version)/mlx-serve-plugin-kit-\(version).tar.gz")
     }
 

@@ -146,7 +146,7 @@ YM="$(TZ=America/New_York date +%y.%-m)"
 if [ "$FAST_DEV" = "1" ] || [ "$IDENTITY" = "-" ]; then
     # The newest release tag behind HEAD (the plist's version without one): `mlx-serve --version` names the plugin
     # kit the app downloads, so a source build must report the release its code is (scripts/dev-version.sh).
-    CALVER="$(bash "$PROJECT_ROOT/scripts/dev-version.sh" "$PROJECT_ROOT" "$INFO_PLIST_SRC" 2>/dev/null || echo "${YM}.0")"
+    CALVER="$(bash "$PROJECT_ROOT/scripts/dev-version.sh" "$PROJECT_ROOT" "$INFO_PLIST_SRC" 2>/dev/null || echo "${YM}.0-ultra")"
 else
     # `gh` is the only thing that knows what has already been published, so its
     # failure is not defaultable. It used to end in `|| echo "0"`, which turns a
@@ -154,15 +154,15 @@ else
     # already cut that month, which is the same UpdateChecker dead end as an
     # unstamped bundle from the other direction. An empty month still yields 0
     # through the jq's own `// 0`; only the COMMAND failing stops the build.
-    # A pre-release tag (vYY.M.N-pre-release.P) does not consume N, as in release.yml.
-    if ! LAST_N=$(gh release list --limit 100 --json tagName --jq "[.[] | .tagName | select(test(\"^v${YM}\\\\.[0-9]+$\")) | sub(\"^v${YM}\\\\.\"; \"\") | tonumber] | max // 0" 2>/dev/null); then
+    # A pre-release tag (vYY.M.N-ultra-pre-release.P) does not consume N, as in release.yml.
+    if ! LAST_N=$(gh release list --limit 100 --json tagName --jq "[.[] | .tagName | select(test(\"^v${YM}\\\\.[0-9]+(-ultra(\\\\.[0-9]+)?)?$\")) | sub(\"^v${YM}\\\\.\"; \"\") | sub(\"-ultra.*$\"; \"\") | tonumber] | max // 0" 2>/dev/null); then
         echo "ERROR: \`gh release list\` failed, so the next CalVer number is unknown."
-        echo "       Defaulting it would stamp v${YM}.1, behind what is already published."
+        echo "       Defaulting it would stamp v${YM}.1-ultra, behind what is already published."
         echo "       Fix it (\`gh auth login\`), or build for yourself: FAST_DEV=1 bash app/build.sh"
         exit 1
     fi
     NEXT_N=$((LAST_N + 1))
-    CALVER="${YM}.${NEXT_N}"
+    CALVER="${YM}.${NEXT_N}-ultra"
 fi
 # The version is stamped into the BUNDLE below, never here. This block used to
 # PlistBuddy the TRACKED app/Info.plist, which dirties the working tree on every

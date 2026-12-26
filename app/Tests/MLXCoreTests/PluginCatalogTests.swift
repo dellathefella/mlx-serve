@@ -62,13 +62,15 @@ final class PluginCatalogTests: XCTestCase {
 
     func testTheKitComesFromTheRunningReleasesAssets() {
         XCTAssertEqual(PluginCatalog.kitURL(version: "26.11.2")?.absoluteString,
-                       "https://github.com/ddalcu/mlx-serve/releases/download/v26.11.2/mlx-serve-plugin-kit-26.11.2.tar.gz")
+                       "https://github.com/dellathefella/mlx-serve-ultra/releases/download/v26.11.2/mlx-serve-plugin-kit-26.11.2.tar.gz")
+        XCTAssertEqual(PluginCatalog.kitURL(version: "26.12.6-ultra.1")?.absoluteString,
+                       "https://github.com/dellathefella/mlx-serve-ultra/releases/download/v26.12.6-ultra.1/mlx-serve-plugin-kit-26.12.6-ultra.1.tar.gz")
         XCTAssertNil(PluginCatalog.kitURL(version: "26.11.2-dev"), "a version no release can carry asks for nothing")
     }
 
     func testRunningVersionIsTheReleaseWithoutTheBuildFlavor() {
-        let out = "[mem] MLX buffer-pool cap 8192 MB (was 249036 MB)\nmlx-serve 26.11.1 (fast)\nmlx 0.32.3\n"
-        XCTAssertEqual(PluginCatalog.runningVersion(fromVersionOutput: out), "26.11.1")
+        let out = "[mem] MLX buffer-pool cap 8192 MB (was 249036 MB)\nmlx-serve 26.12.6-ultra.1 (fast)\nmlx 0.32.3\n"
+        XCTAssertEqual(PluginCatalog.runningVersion(fromVersionOutput: out), "26.12.6-ultra.1")
         XCTAssertEqual(PluginCatalog.runningVersion(fromVersionOutput: "mlx-serve 26.10.3\n"), "26.10.3")
         XCTAssertNil(PluginCatalog.runningVersion(fromVersionOutput: "mlx 0.32.3\n"))
     }

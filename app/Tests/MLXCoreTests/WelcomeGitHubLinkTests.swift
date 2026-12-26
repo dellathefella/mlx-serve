@@ -9,6 +9,6 @@ final class WelcomeGitHubLinkTests: XCTestCase {
         XCTAssertEqual(WelcomeView.gitHubStarURL.absoluteString,
                        "https://github.com/\(UpdateChecker.repo)")
         XCTAssertEqual(WelcomeView.gitHubStarURL.absoluteString,
-                       "https://github.com/ddalcu/mlx-serve")
+                       "https://github.com/dellathefella/mlx-serve-ultra")
     }
 }

@@ -5,8 +5,8 @@ import XCTest
 /// release's body (its CHANGELOG entry, plus whatever was pasted on the page) it shows.
 final class ReleaseNotesTests: XCTestCase {
     func testAsksForTheRunningVersionsTag() {
-        XCTAssertEqual(ReleaseNotes.url(forVersion: "26.11.4").absoluteString,
-                       "https://api.github.com/repos/\(UpdateChecker.repo)/releases/tags/v26.11.4")
+        XCTAssertEqual(ReleaseNotes.url(forVersion: "26.12.6-ultra.1").absoluteString,
+                       "https://api.github.com/repos/\(UpdateChecker.repo)/releases/tags/v26.12.6-ultra.1")
     }
 
     /// Bar: bullets lose their marker and keep their markdown, plain lines stay; headings, HTML

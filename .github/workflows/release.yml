@@ -147,18 +147,18 @@ jobs:
           TZ: America/New_York
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            # CalVer YY.M.N — N auto-increments from the last vYY.M.* release tag.
+            # CalVer YY.M.N-ultra — N auto-increments from the last vYY.M.* release tag.
             PREFIX="$(date +%y.%-m)"
             LAST_N=$(gh release list --limit 100 --json tagName \
-              --jq "[.[] | .tagName | select(test(\"^v${PREFIX}\\\\.[0-9]+$\")) | sub(\"^v${PREFIX}\\\\.\"; \"\") | tonumber] | max // 0")
+              --jq "[.[] | .tagName | select(test(\"^v${PREFIX}\\\\.[0-9]+(-ultra(\\\\.[0-9]+)?)?$\")) | sub(\"^v${PREFIX}\\\\.\"; \"\") | sub(\"-ultra.*$\"; \"\") | tonumber] | max // 0")
             N=$((LAST_N + 1))
-            VERSION="${PREFIX}.${N}"
+            VERSION="${PREFIX}.${N}-ultra"
             # A pre-release does NOT consume the version number: it tags
-            # v<VERSION>-pre-release.<P>, which the `^vYY.M.[0-9]+$` match above
+            # v<VERSION>-pre-release.<P>, which the release match above
             # ignores, so the next run still mints the same N for the real
             # release. P counts the pre-releases of THIS version from 1, read
             # off the existing tags the same way N is, so a sequence reads
-            # v26.8.10-pre-release.1, .2, .3 and then v26.8.10. Every
+            # v26.8.10-ultra-pre-release.1, .2, .3 and then v26.8.10-ultra. Every
             # pre-release is numbered, including the first — an unnumbered one
             # sorts ambiguously against .2 and reads like a different kind of
             # thing rather than the first of a series.
@@ -174,7 +174,7 @@ jobs:
             # PR package: CalVer prefix + PR number + commit — never tagged,
             # never released; only names the artifact and --version output.
             PREFIX="$(date +%y.%-m)"
-            VERSION="${PREFIX}.0-pr${{ github.event.pull_request.number }}.$(git rev-parse --short HEAD)"
+            VERSION="${PREFIX}.0-ultra-pr${{ github.event.pull_request.number }}.$(git rev-parse --short HEAD)"
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"
             echo "tag=" >> "$GITHUB_OUTPUT"
           else
