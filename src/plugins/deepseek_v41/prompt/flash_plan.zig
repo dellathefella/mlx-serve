@@ -27,8 +27,15 @@ pub fn explicitOn(value: ?[]const u8) bool {
     return std.mem.eql(u8, v, "1");
 }
 
-/// Groups of 16 heads a threadgroup (the fa1u microbench's choice: fa4).
+/// Groups of 16 heads a threadgroup (the fa1u microbench's choice: fa4; TP shards step down cleanly to 2 or 1).
 pub const hgn: c_int = 4;
+
+pub fn hgnFor(heads: usize) c_int {
+    if (heads % (16 * @as(usize, @intCast(hgn))) == 0) return hgn;
+    if (heads % 32 == 0) return 2;
+    if (heads % 16 == 0) return 1;
+    return hgn;
+}
 
 /// The kernel's text; its heads-region twin replaces the grouped store's address with the run region's row layout
 /// (`[rows, og, in]`, the span's first row `soff[1]`), as the heads pv twin does.

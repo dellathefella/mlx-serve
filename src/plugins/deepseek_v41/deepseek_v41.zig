@@ -563,6 +563,7 @@ pub const Dsv41Model = struct {
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
+    moe_perm_kernel: ?mlx.mlx_fast_metal_kernel = null,
     /// Zero-SSD Limen-TieredKV (`Lower-O(1)` encoder KV compaction + lossless FP4 snapshot packing).
     tiered_kv: bool = false,
     tiered_kernels: ?tiered_kv.Kernels = null,
@@ -692,6 +693,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_combine_kernel);
+        if (self.moe_perm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
@@ -1875,6 +1877,9 @@ pub const MOE_COMBINE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_co
 
 pub const MOE_ACT_INS = [_][*:0]const u8{ "y", "wts", "lim" };
 pub const MOE_COMBINE_INS = [_][*:0]const u8{ "dn", "inv", "sh" };
+pub const MOE_PERM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_perm.metal");
+pub const MOE_PERM_INS = [_][*:0]const u8{ "order", "flat", "wts" };
+pub const MOE_PERM_OUTS = [_][*:0]const u8{ "inv", "rows", "sidx", "w_sorted" };
 
 /// One output element a thread: rows of ROW elements, the last RD of each
 /// D-wide vector roped (MLX `fast::rope`'s traditional pairs and math), then
@@ -2216,6 +2221,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
         .moe_combine_kernel = try buildKernel("dsv41_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, ""),
+        .moe_perm_kernel = try buildKernel("dsv41_moe_perm", &MOE_PERM_INS, &MOE_PERM_OUTS, MOE_PERM_SOURCE, ""),
     };
     m.pair = opts.pair;
     m.tp = opts.tp;
@@ -2282,6 +2288,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
+        if (m.moe_perm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
     if (flashShape(cfg)) {
         m.hc_eps = try m.own(newHcEps(cfg));
@@ -3460,7 +3467,7 @@ pub fn hcExpandNormLaunch(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *con
 /// with a separate collapse for the NAX mix and a fused launch where the ALU path supports it.
 fn attnHcWide(sc: *Scope, m: *const Dsv41Model, x: A, pres: A, ly: *const Layer, w2: ?A) !struct { pa: Normed, hp: A } {
     const eps = try hcEps(sc, m);
-    if (hcf_k != null and !useHcMixNax(m, dim(x, 0)) and !useHcMixSimd(m, dim(x, 0))) {
+    if (hcf_k != null and !useHcMixNax(m, dim(x, 0))) {
         const r = try hcMixNormFused(sc, m, x, pres, &ly.hc_attn, ly.attn_norm, w2, eps);
         return .{ .pa = r.n, .hp = r.h2 };
     }
@@ -3700,7 +3707,8 @@ fn attnGather(sc: *Scope, m: *const Dsv41Model, sink: A, q: A, qt: A, keys_w: A,
     // MLX_SERVE_DSV41_FLASH_ATTN (flash_attn.zig): the span as one flash kernel (keys in blocks of 128, an online
     // softmax; the scores and probabilities never leave a threadgroup), its heads into the run region where the run
     // takes one (no S or P, so no ring order: every span's carrier gates the run's publish), else grouped.
-    const fa_shape = grouped != null and D == 512 and m.cfg.dsv4_rope_head_dim == 64 and H % (16 * @as(usize, @intCast(fa.hgn))) == 0;
+    const f_hgn: usize = @intCast(fa.hgnFor(H));
+    const fa_shape = grouped != null and D == 512 and m.cfg.dsv4_rope_head_dim == 64 and H % (16 * f_hgn) == 0;
     // On, the ring holds no regions: a wide span the kernel cannot take is refused under an explicit =1, and on by
     // default served by the gather's fresh launches below (never the ring).
     if (fa.ps().explicit and g.flash != null and grouped != null and !fa_shape) return error.FlashAttnShape;
@@ -3792,10 +3800,11 @@ pub fn flashLaunch(sc: *Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, out
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
-    const tg: c_int = 4 * fa.hgn;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @divExact(ci(H), 16 * fa.hgn), ci(L), tg));
+    const f_hgn = fa.hgnFor(H);
+    const tg: c_int = 4 * f_hgn;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * @divExact(ci(H), 16 * f_hgn), ci(L), tg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, tg));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HGN", fa.hgn));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HGN", f_hgn));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "QT", @intFromBool(qt_on)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", 64));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
@@ -5142,6 +5151,34 @@ pub fn flatKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, s
 /// The routed experts over `L` rows at once plus the shared expert `sh`, as `[L, d]` in `x`'s dtype:
 /// the n = L k pairs sorted by expert so each bank streams once, gate+up and down as sorted gathers
 /// (`sortedBank`), the SwiGLU x weight and the unsort + k-sum + shared add one kernel each.
+pub const MoePermOut = struct { inv: A, rows: A, sidx: A, w_sorted: A };
+
+pub fn moePerm(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, order: A, flat: A, wts_flat: A, n: usize, k: usize) !MoePermOut {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const sh = [_]c_int{ci(n)};
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &sh, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((n + 255) / 256 * 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(k)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(n)));
+    const ins = [_]A{ order, flat, wts_flat };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var outs: [4]A = undefined;
+    for (&outs, 0..) |*o, i| {
+        o.* = mlx.mlx_array_new();
+        outs[i] = try sc.res(mlx.mlx_vector_array_get(o, ov, i), o);
+    }
+    return .{ .inv = outs[0], .rows = outs[1], .sidx = outs[2], .w_sorted = outs[3] };
+}
+
 fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A) !A {
     const L = dim(x, 0);
     const k = dim(idx, 1);
@@ -5152,12 +5189,25 @@ fn moePrefill(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(n)});
     var oo = mlx.mlx_array_new();
     const order = try sc.res(mlx.mlx_argsort_axis(&oo, flat, 0, sc.s), &oo);
-    var oi = mlx.mlx_array_new();
-    const inv = try sc.res(mlx.mlx_argsort_axis(&oi, order, 0, sc.s), &oi);
-    const rows = try sc.op2(mlx.mlx_floor_divide, order, try sc.u(@intCast(k)));
-    const sidx = try sc.take(flat, order, 0);
+    const wts_flat = try sc.reshape(wts, &.{ci(n)});
+    var inv: A = undefined;
+    var rows: A = undefined;
+    var sidx: A = undefined;
+    var w_sorted: A = undefined;
+    if (m.moe_perm_kernel != null and mlx.streamIsGpu(sc.s)) {
+        const pm = try moePerm(sc, m.moe_perm_kernel.?, order, flat, wts_flat, n, k);
+        inv = pm.inv;
+        rows = pm.rows;
+        sidx = pm.sidx;
+        w_sorted = pm.w_sorted;
+    } else {
+        var oi = mlx.mlx_array_new();
+        inv = try sc.res(mlx.mlx_argsort_axis(&oi, order, 0, sc.s), &oi);
+        rows = try sc.op2(mlx.mlx_floor_divide, order, try sc.u(@intCast(k)));
+        sidx = try sc.take(flat, order, 0);
+        w_sorted = try sc.take(wts_flat, order, 0);
+    }
     const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
-    const w_sorted = try sc.take(try sc.reshape(wts, &.{ci(n)}), order, 0);
     const dn = (try int8RoutedPrefill(sc, m, e, x3, rows, sidx, w_sorted)) orelse
         try routedPrefill(sc, m, e, x3, rows, sidx, w_sorted);
     return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(n), ci(d) }), inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
@@ -5252,6 +5302,18 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
 pub fn withShared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A) !A {
     const sy = try shared(sc, m, ly, x);
     return addShared(sc, m, y, sy);
+}
+
+fn sharedWithDense(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, gu_t: A, dn_t: A) !A {
+    if (gu_t.ctx != null and dn_t.ctx != null and dim(x, 0) > region_rows and mlx.streamIsGpu(sc.s)) {
+        const y = try sc.matmul(x, gu_t);
+        const L = dim(y, 0);
+        const n = dim(y, -1) / 2;
+        const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+        const act = try flatKernel(sc, m.moe_act_kernel, &.{ y, try sc.ones(&.{ci(L)}, .float32), lim }, &.{ ci(L), ci(n) }, m.act, L * n, &.{.{ .name = "N", .v = ci(n) }});
+        return sc.matmul(act, dn_t);
+    }
+    return shared(sc, m, ly, x);
 }
 
 pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
@@ -6941,8 +7003,12 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // Concatenate strided [span, groups, rank] views once, avoiding a flattening copy per span.
     const join_groups = direct_woa and sp.L == 8192;
     var woa_dense = none;
-    // Under TP, batch spans up to DENSE_ROWS so wo_b dequantizes once and runs dense GEMM instead of per-span QMM.
-    const tp_wob_group: usize = if (m.tp != null and sp.L >= DENSE_ROWS and sp.span < DENSE_ROWS)
+    // Under TP, split wide layers into 2 halves so each half's RDMA `tpSum` overlaps the other half's GPU GEMMs.
+    const tp_pipe = m.tp != null and sp.L >= 4096 and n_spans >= 2 and m.streamed == null and
+        m.ablation == null and m.trace == null and m.stream_tap == null and mlx.streamIsGpu(m.s);
+    const tp_wob_group: usize = if (tp_pipe)
+        (n_spans + 1) / 2
+    else if (m.tp != null and sp.L >= DENSE_ROWS and sp.span < DENSE_ROWS)
         @max(1, @min(n_spans, DENSE_ROWS / @max(sp.span, 1)))
     else
         1;
@@ -7055,6 +7121,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                     else
                         try ly.wo_b.apply(&sc, batch_oa);
                     heads[n_heads] = try sc.keep(sc.out(try tpSum(&sc, m, local_y)));
+                    if (tp_pipe) try asyncEvalAll(&.{heads[n_heads]});
                     n_heads += 1;
                     in_wob = 0;
                 }
@@ -7077,6 +7144,65 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                 ig_start = k + 1;
             }
         }
+    }
+    if (tp_pipe and n_heads == 2) {
+        var sgu_t = none;
+        var sdn_t = none;
+        if (ly.shared_gu) |*gu| if (gu.ext == null and gu.s.ctx != null and ly.shared[2].ext == null and ly.shared[2].s.ctx != null and m.trunk_int8 == null) {
+            sgu_t = try sc.t2(try gu.dense(&sc, m.act));
+            sdn_t = try sc.t2(try ly.shared[2].dense(&sc, m.act));
+        };
+        const eps_ffn = if (hcf_k != null) try hcEps(&sc, m) else none;
+        var pf_h: [2]Staged = undefined;
+        var moe_sums: [2]A = undefined;
+        for (0..2) |hi_idx| {
+            const s0 = hi_idx * tp_wob_group;
+            const s1 = if (hi_idx == 0) tp_wob_group else n_spans;
+            const lo = s0 * sp.span;
+            const hi = sp.bounds(s1 - 1)[1];
+            const xh = try sc.slice(x, 0, lo, hi);
+            const yh = try glp.steerAttnOut(&sc, m, li, heads[hi_idx]);
+            const sph: Split = .{
+                .pre = try sc.slice(pa.sp.pre, 0, lo, hi),
+                .post = try sc.slice(pa.sp.post, 0, lo, hi),
+                .comb = try sc.slice(pa.sp.comb, 0, lo, hi),
+            };
+            pf_h[hi_idx] = if (hcf_k != null) blk: {
+                const f = try hcExpandNormLaunch(&sc, m, xh, yh, &sph, sph.pre, ly.ffn_norm, eps_ffn, null, none);
+                const z = try hcMixWide(&sc, m, f.x1, &ly.hc_ffn, eps_ffn);
+                break :blk .{ .x1 = f.x1, .sp = try hcSplitWide(&sc, m, z, eps_ffn), .h = f.h };
+            } else try hcExpandPreNorm(&sc, m, xh, yh, &sph, sph.pre, &ly.hc_ffn, ly.ffn_norm);
+            const img_h = try sp.imgSlice(&sc, lo, hi);
+            const r = try route(&sc, m, ly, pf_h[hi_idx].h, img_h);
+            const sy = try sharedWithDense(&sc, m, ly, pf_h[hi_idx].h, sgu_t, sdn_t);
+            const y_part = try moePrefill(&sc, m, ly, pf_h[hi_idx].h, r.idx, r.wts, sy);
+            moe_sums[hi_idx] = try tpSum(&sc, m, y_part);
+            try asyncEvalAll(&.{moe_sums[hi_idx]});
+        }
+        var xgs: [2]A = undefined;
+        var pres_h: [2]A = undefined;
+        for (0..2) |hi_idx| {
+            const s0 = hi_idx * tp_wob_group;
+            const s1 = if (hi_idx == 0) tp_wob_group else n_spans;
+            const lo = s0 * sp.span;
+            xgs[hi_idx] = try hcExpand(&sc, pf_h[hi_idx].x1, moe_sums[hi_idx], &pf_h[hi_idx].sp);
+            pres_h[hi_idx] = pf_h[hi_idx].sp.pre;
+            if (hi_idx == 0) try asyncEvalAll(&.{xgs[0]});
+            for (s0..s1) |k| {
+                const a, const b = sp.bounds(k);
+                hold(&sp.xs[k], try sc.slice(xgs[hi_idx], 0, a - lo, b - lo));
+                hold(&sp.pres[k], try sc.slice(pres_h[hi_idx], 0, a - lo, b - lo));
+            }
+        }
+        if (sp.whole.len == 2) {
+            hold(&sp.whole[0], try sc.concat(&xgs, 0));
+            hold(&sp.whole[1], try sc.concat(&pres_h, 0));
+            try asyncEvalAll(&.{ sp.whole[0], sp.whole[1] });
+        } else {
+            try asyncEvalAll(&.{xgs[1]});
+        }
+        tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+        return;
     }
     const joined = try sc.concat(heads[0..n_heads], 0);
     const wo_input = if (join_groups) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;

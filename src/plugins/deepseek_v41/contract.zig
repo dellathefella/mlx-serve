@@ -510,6 +510,66 @@ const MoeAct = struct {
     }
 };
 
+const MoePerm = struct {
+    pub const Params = struct {};
+
+    pub fn count(_: Params, s: Shape) usize {
+        return 4 * s.rows * s.k;
+    }
+
+    pub fn elemCount(s: Shape) usize {
+        return s.rows * s.k;
+    }
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        const total = s.rows * s.k;
+        if (total == 0 or s.n == 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci((total + 255) / 256 * 256), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ci(total)}, .uint32);
+        g.out(&.{ci(total)}, .uint32);
+        g.out(&.{ci(total)}, .uint32);
+        g.out(&.{ci(total)}, .float32);
+        g.int("K", s.k);
+        g.int("N", total);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const total = k.shape.rows * k.shape.k;
+        const order = try k.add(.uint32, &.{total});
+        const flat = try k.add(.uint32, &.{total});
+        const wts = try k.add(.float32, &.{total});
+        for (order, 0..) |*v, i| v.* = @floatFromInt(i);
+        const perm = try k.scratch().alloc(f64, total);
+        defer k.scratch().free(perm);
+        @memcpy(perm, order);
+        rng.shuffle(f64, perm);
+        @memcpy(order, perm);
+        for (flat) |*v| v.* = @floatFromInt(rng.uintLessThan(usize, k.shape.n));
+        kit.uniform(rng, wts, -2, 2);
+        switch (f) {
+            .random, .stress => {},
+            .nonfinite => kit.plantRows(wts, k.shape.rows, k.shape.k),
+        }
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const total = k.shape.rows * k.shape.k;
+        const K = k.shape.k;
+        @memset(mag, 0);
+        const ord = k.in(0);
+        const fl = k.in(1);
+        const wt = k.in(2);
+        for (0..total) |i| {
+            const src: usize = @intFromFloat(ord[i]);
+            out[src] = @floatFromInt(i);
+            out[total + i] = @floatFromInt(src / K);
+            out[2 * total + i] = fl[src];
+            out[3 * total + i] = wt[src];
+        }
+    }
+};
+
 const MoeCombine = struct {
     pub const Params = struct { k: usize = TOPK };
 
@@ -4445,6 +4505,7 @@ fn GgufMoe(comptime ty: gguf_quants.GgmlType) type {
 const dn_l = launch("dsv41_moe_dn", moe_dn_ins, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER, 0, 928, false);
 const act_l = launch("dsv41_moe_act", &.{ "y", "wts", "lim" }, &.{"out"}, v41.MOE_ACT_SOURCE, "", 0, 1024, false);
 const combine_l = launch("dsv41_moe_combine", &.{ "dn", "inv", "sh" }, &.{"out"}, v41.MOE_COMBINE_SOURCE, "", 0, 1024, false);
+const perm_l = launch("dsv41_moe_perm", &v41.MOE_PERM_INS, &v41.MOE_PERM_OUTS, v41.MOE_PERM_SOURCE, "", 0, 1024, false);
 
 pub const relu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN q . k dot scores as 0: metal::max(dot, 0) drops NaN where relu (the reference, torch) propagates it" };
 pub const quant_nan: spec.Nan = .{ .stated = "classes as float64 gives them; quantized entries within the quantizer's envelope of their bounds" };
@@ -5019,6 +5080,20 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .served = &.{ .{ .rows = 17, .n = DIM, .k = TOPK }, .{ .rows = 64, .n = 256, .k = TOPK } },
     });
+    try kit.add(set, MoePerm, &perm_l, .{}, .{
+        .name = "dsv41 moe_perm (prefill permutation invert + sorted route gather)",
+        .accum = .none,
+        .depth = depthOne,
+        .ops = 0,
+        .out = .f32,
+        .outs = &.{
+            .{ .elem = .u32, .count = MoePerm.elemCount },
+            .{ .elem = .u32, .count = MoePerm.elemCount },
+            .{ .elem = .u32, .count = MoePerm.elemCount },
+            .{ .elem = .f32, .count = MoePerm.elemCount },
+        },
+        .served = &.{ .{ .rows = 17, .n = 384, .k = 6 }, .{ .rows = 64, .n = 384, .k = TOPK } },
+    });
 }
 
 // ── tests ──
@@ -5081,6 +5156,7 @@ const Shell = struct {
         m.moe_dn_kernel = try b("dsv41_moe_dn", &v41.MOE_DN_INS, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER);
         m.moe_act_kernel = try b("dsv41_moe_act", &v41.MOE_ACT_INS, &.{"out"}, v41.MOE_ACT_SOURCE, "");
         m.moe_combine_kernel = try b("dsv41_moe_combine", &v41.MOE_COMBINE_INS, &.{"out"}, v41.MOE_COMBINE_SOURCE, "");
+        m.moe_perm_kernel = try b("dsv41_moe_perm", &v41.MOE_PERM_INS, &v41.MOE_PERM_OUTS, v41.MOE_PERM_SOURCE, "");
         const use_nax = device.naxAvailable();
         m.idx_nax_kernel = if (use_nax) try v41.buildIdxNaxKernel() else null;
         m.idx_nax_wide_kernel = if (use_nax) try v41.buildIdxNaxWideKernel() else null;
@@ -5093,6 +5169,7 @@ const Shell = struct {
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.moe_perm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.engram_abl_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
@@ -5723,5 +5800,10 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     {
         const r = try ours(MoeCombine, a, &combine_l, .{}, .{ .rows = 3, .n = 256, .k = TOPK });
         try Expect.same(r.c, r.bytes, &.{try v41.flatKernel(&sc, m.moe_combine_kernel, r.c.args[0..3], &.{ 3, 256 }, act, 3 * 256, &.{ .{ .name = "D", .v = 256 }, .{ .name = "K", .v = TOPK } })});
+    }
+    {
+        const r = try ours(MoePerm, a, &perm_l, .{}, .{ .rows = 5, .n = 64, .k = 6 });
+        const pm = try v41.moePerm(&sc, m.moe_perm_kernel.?, r.c.args[0], r.c.args[1], r.c.args[2], 5 * 6, 6);
+        try Expect.same(r.c, r.bytes, &.{ pm.inv, pm.rows, pm.sidx, pm.w_sorted });
     }
 }

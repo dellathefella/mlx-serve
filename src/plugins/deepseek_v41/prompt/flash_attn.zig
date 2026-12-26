@@ -17,6 +17,7 @@ pub const Mode = plan.Mode;
 pub const Error = plan.Error;
 pub const parse = plan.parse;
 pub const hgn = plan.hgn;
+pub const hgnFor = plan.hgnFor;
 pub const source = plan.source;
 pub const regionTwin = plan.regionTwin;
 
