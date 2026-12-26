@@ -1198,7 +1198,7 @@ pub const RopeTail = struct {
         g.out(&.{ ci(s.rows), ci(s.n), ci(s.k) }, p.ot);
         g.int("RD", RD);
         g.int("ROW", s.n * s.k);
-        g.int("QK", @intFromEnum(p.qk));
+        g.int("QK", @backingInt(p.qk));
         g.dtype("T", act);
         g.dtype("OT", p.ot);
         return g;
@@ -4395,6 +4395,8 @@ const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" },
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_gather_l = metal.Launch{ .name = "dsv41_index_nax_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_GATHER_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const idx_simd_wide_l = metal.Launch{ .name = "dsv41_index_simd_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_SIMD_WIDE_SOURCE, .header = "", .tg_bytes = 32 * IHD * 2 + 8 * 64 * 4, .offline = false, .min_gen = 15 };
+const idx_simd_wide_gather_l = metal.Launch{ .name = "dsv41_index_simd_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_SIMD_WIDE_GATHER_SOURCE, .header = "", .tg_bytes = 8 * 64 * 2 + 8 * 64 * 4, .offline = false, .min_gen = 15 };
 pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER, 0, 1024, false);
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
@@ -4745,6 +4747,22 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 8 }, .{} },
         .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD }, .{ .rows = 9, .n = 65, .k = IHD } },
         .nax = true,
+    });
+    try kit.add(set, IdxNaxWide, &idx_simd_wide_l, .{}, .{
+        .name = "dsv41 idx_simd_wide (wide indexer, M3+ 8x8 simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 256, .k = IHD }, .{ .rows = 25, .n = 33, .k = IHD }, .{ .rows = 48, .n = 200, .k = IHD } },
+    });
+    try kit.add(set, IdxNaxWideGather, &idx_simd_wide_gather_l, .{}, .{
+        .name = "dsv41 idx_simd_wide_gather (wide candidate-block gather, M3+ 8x8 simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 8 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD }, .{ .rows = 9, .n = 65, .k = IHD } },
     });
     const rope_served: []const Shape = &.{ .{ .rows = 1, .n = 8, .k = HD }, .{ .rows = REGION, .n = 8, .k = HD } };
     try kit.add(set, RopeTail, &rope_l, .{ .qk = .none, .off = 3001 }, .{
@@ -5562,6 +5580,14 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     if (m.idx_nax_wide_gather_kernel != null) {
         const r = try ours(IdxNaxWideGather, a, &idx_nax_wide_gather_l, .{}, .{ .rows = 18, .n = 300, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideGatherNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]), r.c.args[5], IdxNaxWideGather.bs)});
+    }
+    if (m.idx_simd_wide_kernel != null) {
+        const r = try ours(IdxNaxWide, a, &idx_simd_wide_l, .{}, .{ .rows = 25, .n = 200, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideSimd(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
+    }
+    if (m.idx_simd_wide_gather_kernel != null) {
+        const r = try ours(IdxNaxWideGather, a, &idx_simd_wide_gather_l, .{}, .{ .rows = 18, .n = 300, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideGatherSimd(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]), r.c.args[5], IdxNaxWideGather.bs)});
     }
     {
         const r = try ours(Engram, a, &engram_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });

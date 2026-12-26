@@ -536,6 +536,10 @@ pub const Dsv41Model = struct {
     idx_nax_wide_kernel: ?mlx.mlx_fast_metal_kernel = null,
     /// Release-shape wide NAX candidate-block gather scorer (`IDX_NAX_WIDE_GATHER_SOURCE`, bf16 keys); null without NAX.
     idx_nax_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// Release-shape wide M3+ `simdgroup_matrix` indexer scorer (`IDX_SIMD_WIDE_SOURCE`, bf16 keys); null on NAX or pre-M3.
+    idx_simd_wide_kernel: ?mlx.mlx_fast_metal_kernel = null,
+    /// Release-shape wide M3+ `simdgroup_matrix` candidate-block gather scorer (`IDX_SIMD_WIDE_GATHER_SOURCE`, bf16 keys).
+    idx_simd_wide_gather_kernel: ?mlx.mlx_fast_metal_kernel = null,
     gate_kernel: mlx.mlx_fast_metal_kernel,
     topk_kernel: mlx.mlx_fast_metal_kernel,
     dense_f32x_kernel: mlx.mlx_fast_metal_kernel,
@@ -664,6 +668,8 @@ pub const Dsv41Model = struct {
         if (self.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (self.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_simd_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (self.idx_simd_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(self.gate_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.hc_mix_kernel);
@@ -1750,6 +1756,13 @@ pub const IDX_NAX_WIDE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_n
 /// zero threadgroup memory, scoring only each query's `blocks` (`KB * BS` keys) via `matmul2d(16, 32, 32)`.
 pub const IDX_NAX_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_nax_wide_gather.metal");
 
+/// Wide M3+ `simdgroup_matrix` indexer (`IH=32, IHD=128`, bf16 keys): 8 simdgroups (`RB=24` query rows/TG),
+/// staging 32 keys once in threadgroup memory across 24 query rows.
+pub const IDX_SIMD_WIDE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_simd_wide.metal");
+
+/// Wide M3+ `simdgroup_matrix` candidate-block gather indexer (`IH=32, IHD=128`, bf16 keys).
+pub const IDX_SIMD_WIDE_GATHER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_simd_wide_gather.metal");
+
 /// Router logits `[L, E]` in f32 from bf16 rows: one simdgroup an expert,
 /// 8 inputs a lane per step.
 pub const GATE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate.metal");
@@ -1949,6 +1962,14 @@ pub fn buildIdxNaxWideKernel() !mlx.mlx_fast_metal_kernel {
 
 pub fn buildIdxNaxWideGatherKernel() !mlx.mlx_fast_metal_kernel {
     return buildKernel("dsv41_index_nax_wide_gather", &IDX_GATHER_INS, &.{"scores"}, IDX_NAX_WIDE_GATHER_SOURCE, dkern.attn.HEADER);
+}
+
+pub fn buildIdxSimdWideKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_simd_wide", &IDX_INS, &.{"scores"}, IDX_SIMD_WIDE_SOURCE, "");
+}
+
+pub fn buildIdxSimdWideGatherKernel() !mlx.mlx_fast_metal_kernel {
+    return buildKernel("dsv41_index_simd_wide_gather", &IDX_GATHER_INS, &.{"scores"}, IDX_SIMD_WIDE_GATHER_SOURCE, "");
 }
 
 pub const ATTN_INS = [_][*:0]const u8{ "q", "ring", "comp", "topk", "sink", "meta", "scal" };
@@ -2221,6 +2242,8 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_simd_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_simd_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
@@ -2256,6 +2279,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
         m.idx_nax_wide_gather_kernel = try buildIdxNaxWideGatherKernel();
+    } else if (device.deviceGeneration().gen >= 15 and mlx.metalKernelsAvailable()) {
+        m.idx_simd_wide_kernel = try buildIdxSimdWideKernel();
+        m.idx_simd_wide_gather_kernel = try buildIdxSimdWideGatherKernel();
     }
     if (worker) {
         m.embed = .{ .w = none };
@@ -2375,6 +2401,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
+    if (m.idx_simd_wide_kernel != null) log.info("deepseek_v41: wide simdgroup_matrix indexer + gather kernels on{s}\n", .{if (opts.tp != null) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     return m;
 }
 
@@ -3871,6 +3898,26 @@ pub fn useIndexNaxWideGather(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys
         bs > 0 and kb > 0 and mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
 }
 
+/// Whether wide prefill uses `indexScoresWideSimd` (`IH=32, IHD=128`, bf16 keys) on M3+ non-NAX GPUs.
+pub fn useIndexSimdWide(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool {
+    return m.idx_simd_wide_kernel != null and mlx.streamIsGpu(s) and
+        mlx.getShape(q).len == 3 and mlx.getShape(keys).len == 2 and
+        dim(q, 0) > region_rows and dim(keys, 0) > 0 and dim(keys, 1) == 128 and
+        mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
+}
+
+/// Whether wide prefill uses `indexScoresWideGatherSimd` over candidate `blocks` (`IH=32, IHD=128`, bf16 keys).
+pub fn useIndexSimdWideGather(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A, bs: usize, kb: usize) bool {
+    return m.idx_simd_wide_gather_kernel != null and mlx.streamIsGpu(s) and
+        mlx.getShape(q).len == 3 and mlx.getShape(keys).len == 2 and
+        dim(q, 0) > region_rows and dim(keys, 0) > 0 and dim(keys, 1) == 128 and
+        bs > 0 and kb > 0 and mlx.mlx_array_dtype(keys) == .bfloat16 and dim(q, 1) == 32 and dim(q, 2) == 128;
+}
+
+fn useIndexWideGather(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A, bs: usize, kb: usize) bool {
+    return useIndexNaxWideGather(m, s, q, keys, bs, kb) or useIndexSimdWideGather(m, s, q, keys, bs, kb);
+}
+
 /// Whether `indexScores` will take `indexScoresNax` for `(m, s, q, keys)`.
 pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool {
     const dt = mlx.mlx_array_dtype(keys);
@@ -3878,10 +3925,12 @@ pub fn useIndexNax(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys: A) bool 
 }
 
 /// The indexer's scores `[L, nb]` (`IDX_SCORE_SOURCE`): a decode block keeps the scalar kernel's bits,
-/// a wide block takes the release wide NAX scorer or multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
+/// a wide block takes the release wide NAX/SIMD scorer or multi-row NAX matrix kernel where available and eligible, else `idx_tile`.
 pub fn indexScores(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     if (useIndexNaxWide(m, sc.s, q, keys))
         return indexScoresWideNax(sc, m, q, keys, weights, wscale, p0, ratio);
+    if (useIndexSimdWide(m, sc.s, q, keys))
+        return indexScoresWideSimd(sc, m, q, keys, weights, wscale, p0, ratio);
     if (useIndexNax(m, sc.s, q, keys))
         return indexScoresNax(sc, m, q, keys, weights, wscale, p0, ratio);
     const L = dim(q, 0);
@@ -3907,6 +3956,14 @@ pub fn idxNaxWideGeom(L: usize, nb: usize) struct { it: usize, gx: usize, gy: us
 }
 
 pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresWideOn(sc, m.idx_nax_wide_kernel.?, q, keys, weights, wscale, p0, ratio);
+}
+
+pub fn indexScoresWideSimd(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    return indexScoresWideOn(sc, m.idx_simd_wide_kernel.?, q, keys, weights, wscale, p0, ratio);
+}
+
+fn indexScoresWideOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     const L = dim(q, 0);
     const nb = dim(keys, 0);
     const geom = idxNaxWideGeom(L, nb);
@@ -3922,7 +3979,7 @@ pub fn indexScoresWideNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weigh
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_nax_wide_kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -3941,6 +3998,21 @@ pub fn idxNaxWideGatherGeom(L: usize, nc: usize) struct { it: usize, gx: usize, 
 }
 
 pub fn indexScoresWideGatherNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
+    return indexScoresWideGatherOn(sc, m.idx_nax_wide_gather_kernel.?, q, keys, weights, wscale, p0, ratio, blocks, bs);
+}
+
+pub fn indexScoresWideGatherSimd(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
+    return indexScoresWideGatherOn(sc, m.idx_simd_wide_gather_kernel.?, q, keys, weights, wscale, p0, ratio, blocks, bs);
+}
+
+fn indexScoresWideGather(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
+    return if (m.idx_nax_wide_gather_kernel != null)
+        indexScoresWideGatherNax(sc, m, q, keys, weights, wscale, p0, ratio, blocks, bs)
+    else
+        indexScoresWideGatherSimd(sc, m, q, keys, weights, wscale, p0, ratio, blocks, bs);
+}
+
+fn indexScoresWideGatherOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
     const L = dim(q, 0);
     if (mlx.getShape(q).len != 3 or mlx.getShape(keys).len != 2 or dim(keys, 1) != 128 or mlx.getShape(blocks).len != 2 or dim(blocks, 0) != L) return error.Dsv41CandidateIds;
     const nc = dim(blocks, 1) * bs;
@@ -3959,7 +4031,7 @@ pub fn indexScoresWideGatherNax(sc: *Scope, m: *const Dsv41Model, q: A, keys: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.idx_nax_wide_gather_kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -4454,8 +4526,8 @@ fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A,
     if (cand_src >= 0 and li > @as(usize, @intCast(cand_src)) and sh.cand.ctx != null and mlx.mlx_array_dtype(sh.cand) == .int32) {
         if (mlx.getShape(sh.cand).len != 2 or dim(sh.cand, 0) != L) return error.Dsv41CandidateIds;
         const ckb = dim(sh.cand, 1);
-        if (!useIndexNaxWideGather(m, sc.s, q, keys, bs, ckb)) return error.Dsv41CandidateIds;
-        const g_scores = try indexScoresWideGatherNax(sc, m, q, keys, w, wscale, p0, r, sh.cand, bs);
+        if (!useIndexWideGather(m, sc.s, q, keys, bs, ckb)) return error.Dsv41CandidateIds;
+        const g_scores = try indexScoresWideGather(sc, m, q, keys, w, wscale, p0, r, sh.cand, bs);
         const local_idx = try topkRows(sc, m, g_scores, @min(k, dim(g_scores, 1)));
         const bs_i = try sc.i(ci(bs));
         const blk_slot = try sc.op2(mlx.mlx_floor_divide, local_idx, bs_i);
@@ -4486,7 +4558,7 @@ fn indexerQWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A,
         blocks = try sc.where(try sc.op2(mlx.mlx_equal, try sc.astype(bidx, .float32), last), try sc.f(std.math.inf(f32)), blocks);
         const chosen = try topkRows(sc, m, blocks, kb);
         const reach = try sc.op2(mlx.mlx_greater, try sc.takeAlong(blocks, chosen, -1), ninf);
-        if (m.trace == null and useIndexNaxWideGather(m, sc.s, q, keys, bs, kb) and igroup.gatherWideOn(nb, bs, kb, c.dsv4_index_topk)) {
+        if (m.trace == null and useIndexWideGather(m, sc.s, q, keys, bs, kb) and igroup.gatherWideOn(nb, bs, kb, c.dsv4_index_topk)) {
             sh.cand = try sc.where(reach, chosen, try sc.i(-1));
         } else {
             var o = mlx.mlx_array_new();
@@ -5745,6 +5817,11 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
     const ly = &m.layers[li];
+    if (try ffnInPostFused(sc, m, ly, ao, x, sa)) |f| {
+        pre.* = f.sf.pre;
+        const part = try moeFused(sc, m, ly, f.h2, f.idx, f.wts) orelse try moePartial(sc, m, ly, f.h2, f.idx, f.wts);
+        return hcExpand(sc, f.x1, try abl.ablate(sc, m, try tpSum(sc, m, part)), &f.sf);
+    }
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
@@ -5800,6 +5877,32 @@ fn ffnInFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, oa: A, x: A, s
     const dims: dkern.ffn_in.Dims = .{ .rows = dim(x, 0), .d = c.hidden_size, .k = dim(oa, 1), .e = dim(ly.gate_w, 0), .top_k = ly.top_k, .iters = c.dsv4_hc_sinkhorn_iters, .norm = c.moe_route_norm and ly.top_k > 1 };
     const scal = try routerScale(sc, m);
     return dkern.ffn_in.launch(sc, k, dims, dkern.ffn_in.weightsOf(ly), oa, x, sa, try hcEps(sc, m), scal);
+}
+
+/// Post-tpSum FFN entry (`dec_ffn_in_expand` + `dec_ffn_in_post`) over already-projected `ao` `[R, D]`.
+fn ffnInPostFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, ao: A, x: A, sa: *const Split) !?dkern.ffn_in.Out {
+    const k = m.dec.ffn_in orelse return null;
+    const c = &m.cfg;
+    if (!mlx.streamIsGpu(sc.s) or m.act != .bfloat16) return null;
+    if (mlx.getShape(x).len != 3 or mlx.getShape(ao).len != 2) return null;
+    const rows = dim(x, 0);
+    const d = c.hidden_size;
+    if (rows < 1 or rows > dkern.max_rows or dim(x, 1) != 4 or dim(x, 2) != d or dim(ao, 0) != rows or dim(ao, 1) != d) return null;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(ao) != .bfloat16) return null;
+    if (ly.gate_w.ctx == null or ly.gate_bias.ctx == null or mlx.mlx_array_dtype(ly.gate_w) != .bfloat16 or mlx.mlx_array_dtype(ly.gate_bias) != .float32) return null;
+    if (mlx.getShape(ly.gate_w).len != 2 or dim(ly.gate_w, 1) != d) return null;
+    const e = dim(ly.gate_w, 0);
+    if (mlx.mlx_array_size(ly.gate_bias) != e) return null;
+    if (mlx.mlx_array_dtype(ly.ffn_norm) != .bfloat16 or mlx.mlx_array_size(ly.ffn_norm) != d) return null;
+    if (mlx.mlx_array_dtype(ly.hc_ffn.fn_w) != .float32 or mlx.mlx_array_size(ly.hc_ffn.fn_w) != 24 * 4 * d) return null;
+    if (mlx.mlx_array_dtype(ly.hc_ffn.scale) != .float32 or mlx.mlx_array_size(ly.hc_ffn.scale) != 24) return null;
+    if (mlx.mlx_array_dtype(ly.hc_ffn.base) != .float32 or mlx.mlx_array_size(ly.hc_ffn.base) != 24) return null;
+    if (mlx.mlx_array_dtype(sa.pre) != .float32 or mlx.mlx_array_size(sa.pre) != rows * 4) return null;
+    if (mlx.mlx_array_dtype(sa.post) != .float32 or mlx.mlx_array_size(sa.post) != rows * 4) return null;
+    if (mlx.mlx_array_dtype(sa.comb) != .float32 or mlx.mlx_array_size(sa.comb) != rows * 16) return null;
+    const dims: dkern.ffn_in.Dims = .{ .rows = rows, .d = d, .e = e, .top_k = ly.top_k, .iters = c.dsv4_hc_sinkhorn_iters, .norm = c.moe_route_norm and ly.top_k > 1 };
+    const scal = try routerScale(sc, m);
+    return dkern.ffn_in.launchPost(sc, k, dims, dkern.ffn_in.weightsOf(ly), ao, x, sa, try hcEps(sc, m), scal);
 }
 
 /// A block up to its FFN: the stream after attention, the FFN's mix and the
@@ -10873,6 +10976,106 @@ test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx
     try testing.expect(!useIndexNaxWide(&m, sc.s, f16_in.q, try sc.zeros(&.{ 100, 64 }, .bfloat16)));
 }
 
+test "dsv41 index_simd_wide: M3+ simdgroup_matrix wide scorer and candidate-block gather match idx_tile scores" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or device.deviceGeneration().gen < 15) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    const gpa = testing.allocator;
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.idx_score_kernel = try buildIdxScoreKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_score_kernel);
+    m.idx_tile_kernel = try buildKernel("dsv41_index_tile", &IDX_INS, &.{"scores"}, IDX_TILE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_tile_kernel);
+    m.idx_nax_kernel = null;
+    m.idx_nax_wide_kernel = null;
+    m.idx_nax_wide_gather_kernel = null;
+    m.idx_simd_wide_kernel = try buildIdxSimdWideKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_simd_wide_kernel.?);
+    m.idx_simd_wide_gather_kernel = try buildIdxSimdWideGatherKernel();
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.idx_simd_wide_gather_kernel.?);
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 31));
+
+    const Case = struct { L: usize, nb: usize, p0: usize, ratio: usize };
+    const cases = [_]Case{
+        .{ .L = 17, .nb = 5, .p0 = 0, .ratio = 2 },
+        .{ .L = 23, .nb = 31, .p0 = 1, .ratio = 1 },
+        .{ .L = 24, .nb = 32, .p0 = 0, .ratio = 1 },
+        .{ .L = 25, .nb = 33, .p0 = 10, .ratio = 2 },
+        .{ .L = 70, .nb = 130, .p0 = 37, .ratio = 2 },
+        .{ .L = 256, .nb = 4099, .p0 = 2000, .ratio = 2 },
+    };
+    const ws: f32 = 1.0 / @sqrt(@as(f32, 32 * 128));
+    for (cases) |cs| {
+        const in = try randIdxInputs(&sc, key, cs.L, cs.nb, 32, 128, .bfloat16, true);
+        try testing.expect(useIndexSimdWide(&m, sc.s, in.q, in.keys));
+        const want_a = try indexScoresTiled(&sc, &m, in.q, in.keys, in.w, ws, cs.p0, cs.ratio);
+        const wide_a = try indexScoresWideSimd(&sc, &m, in.q, in.keys, in.w, ws, cs.p0, cs.ratio);
+        const disp_a = try indexScores(&sc, &m, in.q, in.keys, in.w, ws, cs.p0, cs.ratio);
+        const want = try hostF32(want_a);
+        defer gpa.free(want);
+        const wide = try hostF32(wide_a);
+        defer gpa.free(wide);
+        const disp = try hostF32(disp_a);
+        defer gpa.free(disp);
+        try testing.expectEqualSlices(f32, wide, disp);
+        for (want, wide) |w, v| {
+            if (std.math.isInf(w)) try testing.expectEqual(w, v) else try testing.expectApproxEqAbs(w, v, 1e-4 * @max(1.0, @abs(w)));
+        }
+    }
+
+    const bs: usize = 8;
+    for ([_]struct { L: usize, nb: usize, kb: usize, p0: usize, ratio: usize }{
+        .{ .L = 17, .nb = 67, .kb = 5, .p0 = 50, .ratio = 1 },
+        .{ .L = 20, .nb = 140, .kb = 12, .p0 = 100, .ratio = 2 },
+        .{ .L = 33, .nb = 520, .kb = 32, .p0 = 400, .ratio = 1 },
+    }) |gc| {
+        const in = try randIdxInputs(&sc, key, gc.L, gc.nb, 32, 128, .bfloat16, true);
+        const n_blocks = (gc.nb + bs - 1) / bs;
+        const blk_h = try gpa.alloc(i32, gc.L * gc.kb);
+        defer gpa.free(blk_h);
+        for (0..gc.L) |r| {
+            const keep = @min(gc.kb - 1, n_blocks);
+            for (0..gc.kb) |j| blk_h[r * gc.kb + j] = if (j < keep) @intCast((j * 2 + r) % n_blocks) else -1;
+            std.mem.sort(i32, blk_h[r * gc.kb ..][0..keep], {}, std.sort.asc(i32));
+        }
+        const blocks = try sc.ints(blk_h, &.{ ci(gc.L), ci(gc.kb) });
+        const full = try hostF32(try indexScoresTiled(&sc, &m, in.q, in.keys, in.w, ws, gc.p0, gc.ratio));
+        defer gpa.free(full);
+        const got = try hostF32(try indexScoresWideGatherSimd(&sc, &m, in.q, in.keys, in.w, ws, gc.p0, gc.ratio, blocks, bs));
+        defer gpa.free(got);
+        const nc = gc.kb * bs;
+        try testing.expectEqual(gc.L * nc, got.len);
+        for (0..gc.L) |r| {
+            const seen = (gc.p0 + r + 1) / gc.ratio;
+            for (0..nc) |s| {
+                const b = blk_h[r * gc.kb + s / bs];
+                const raw = if (b < 0) gc.nb else @as(usize, @intCast(b)) * bs + s % bs;
+                const exp = if (b >= 0 and raw < seen and raw < gc.nb) full[r * gc.nb + raw] else -std.math.inf(f32);
+                const v = got[r * nc + s];
+                if (std.math.isInf(exp)) try testing.expectEqual(exp, v) else try testing.expectApproxEqAbs(exp, v, 1e-4 * @max(1.0, @abs(exp)));
+            }
+        }
+    }
+
+    {
+        const ov_in = try randIdxInputs(&sc, key, 17, 64, 32, 128, .bfloat16, true);
+        var ov_blk: [17 * 2]i32 = undefined;
+        for (0..17) |r| {
+            ov_blk[r * 2] = 0x1FFFFFFF;
+            ov_blk[r * 2 + 1] = 0x20000000;
+        }
+        const ov_got = try hostF32(try indexScoresWideGatherSimd(&sc, &m, ov_in.q, ov_in.keys, ov_in.w, ws, 50, 1, try sc.ints(&ov_blk, &.{ 17, 2 }), bs));
+        defer gpa.free(ov_got);
+        for (ov_got) |v| try testing.expectEqual(-std.math.inf(f32), v);
+        const bad_blocks = try sc.ints(ov_blk[0..16], &.{ 8, 2 });
+        try testing.expectError(error.Dsv41CandidateIds, indexScoresWideGatherSimd(&sc, &m, ov_in.q, ov_in.keys, ov_in.w, ws, 50, 1, bad_blocks, bs));
+    }
+}
+
 test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across tp sizes 2, 3, 4 and odd L" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
@@ -10904,6 +11107,8 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         .idx_nax_kernel = if (device.naxAvailable()) try buildIdxNaxKernel() else null,
         .idx_nax_wide_kernel = if (device.naxAvailable()) try buildIdxNaxWideKernel() else null,
         .idx_nax_wide_gather_kernel = if (device.naxAvailable()) try buildIdxNaxWideGatherKernel() else null,
+        .idx_simd_wide_kernel = if (!device.naxAvailable() and device.deviceGeneration().gen >= 15) try buildIdxSimdWideKernel() else null,
+        .idx_simd_wide_gather_kernel = if (!device.naxAvailable() and device.deviceGeneration().gen >= 15) try buildIdxSimdWideGatherKernel() else null,
         .gate_kernel = .{ .ctx = null },
         .topk_kernel = try buildKernel("dsv41_topk", &.{"x"}, &.{"out"}, TOPK_SOURCE, TOPK_HEADER),
         .dense_f32x_kernel = .{ .ctx = null },
@@ -10929,6 +11134,8 @@ test "dsv41 tp sp_index: row-sharded wide indexer matches unsharded picks across
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_simd_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_simd_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_fast_metal_kernel_free(m.topk_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
     }

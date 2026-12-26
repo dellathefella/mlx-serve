@@ -1,9 +1,13 @@
 // dec_moe_fp4_down: the routed (mxfp4) and shared (mxfp8) down projections of one decode row, the combine and the hc
 // expand into the next stream. A threadgroup is NC adjacent output columns of one row r: simdgroup j < TOPK is the row's
 // j-th pick, simdgroup TOPK the shared expert; lane l sums column l % NC over units l / NC, + 32 / NC... (the columns'
-// rows are adjacent in the bank). The slot sums are added in that order and rounded to T where `hcExpand` reads y.
-const uint d0 = threadgroup_position_in_grid.x * NC;
-const uint r = threadgroup_position_in_grid.y;
+// rows are adjacent in the bank). Cycle rows over L2-sized column tiles so the shared expert and repeated routed picks stay
+// cache-resident across R > 1 verify/batch rows.
+constexpr uint GCOLS = uint(N / NC);
+constexpr uint TILE = (R > 1 && GCOLS >= 128u && GCOLS % 64u == 0u) ? 64u : GCOLS;
+const uint lin = R > 1 ? (threadgroup_position_in_grid.y * GCOLS + threadgroup_position_in_grid.x) : 0u;
+const uint r = R > 1 ? ((lin / TILE) % uint(R)) : threadgroup_position_in_grid.y;
+const uint d0 = (R > 1 ? ((lin / (TILE * uint(R))) * TILE + (lin % TILE)) : threadgroup_position_in_grid.x) * uint(NC);
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint c = lane % NC;

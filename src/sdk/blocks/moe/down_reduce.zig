@@ -84,7 +84,7 @@ fn getGatherQmvDownReduceKernel(d: Dequant) !mlx.mlx_fast_metal_kernel {
 /// kernel share it so a row's sum keeps one accumulation order on both paths. 4 spills its hoisted packs.
 /// A generation nobody measured keeps 8; 16 is measured on G17 (M5).
 fn downredLanesFor(gen: u32, phone: bool) c_int {
-    return if (gen == 17 and !phone) 16 else 8;
+    return if ((gen == 15 or gen == 17) and !phone) 16 else 8;
 }
 
 pub fn downredLpr() c_int {
@@ -282,10 +282,12 @@ pub var downred_override: ?bool = null;
 
 // ── tests ──
 
-test "down+reduce lanes per row: 16 on G17, 8 on every other generation and on phones" {
-    try std.testing.expectEqual(@as(c_int, 16), downredLanesFor(17, false));
-    try std.testing.expectEqual(@as(c_int, 8), downredLanesFor(17, true));
-    for ([_]u32{ 0, 13, 14, 15, 16, 18, 19 }) |g| try std.testing.expectEqual(@as(c_int, 8), downredLanesFor(g, false));
+test "down+reduce lanes per row: 16 on G15 and G17, 8 on every other generation and on phones" {
+    for ([_]u32{ 15, 17 }) |g| {
+        try std.testing.expectEqual(@as(c_int, 16), downredLanesFor(g, false));
+        try std.testing.expectEqual(@as(c_int, 8), downredLanesFor(g, true));
+    }
+    for ([_]u32{ 0, 13, 14, 16, 18, 19 }) |g| try std.testing.expectEqual(@as(c_int, 8), downredLanesFor(g, false));
 }
 
 test "moe down+reduce fused: no worse than gatherQmv + multiply + sum vs fp32 truth (nvfp4 + affine)" {

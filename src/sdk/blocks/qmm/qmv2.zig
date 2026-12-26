@@ -129,11 +129,25 @@ const MMA_G16 = MmaGeom{ .rb = 1, .sgs = 4, .split = 1 };
 pub fn planFor(gen: u32, phone: bool, dt: mlx.mlx_dtype, m: c_int, n: c_int, k: c_int) Plan {
     if (m < 1 or m > MMA_MAX_ROWS or (m > MAX_ROWS and gen != 16)) return .stock;
     if (phone) return .legacy;
-    const measured = gen == 13 or gen == 16 or gen == 17;
+    const measured = gen == 13 or gen == 15 or gen == 16 or gen == 17;
     if (!measured) return .legacy;
     if (n < 2048) return .stock;
     return switch (gen) {
         13 => .{ .rows = R4G2 },
+        15 => if (m >= 6)
+            .{ .mma = MMA_G16 }
+        else if (m == 1)
+            .{ .rows = R4G2 }
+        else if (dt == .float16)
+            (if (m <= 3) .{ .rows = R2G4 } else .stock)
+        else if (m == 2)
+            .{ .rows = R2G8 }
+        else if (m == 3)
+            .{ .rows = R4G2 }
+        else if (m == 4)
+            .{ .rows = R4G8 }
+        else
+            .stock,
         16 => if (m >= 5) .{ .mma = MMA_G16 } else if (m == 1) .{ .rows = R2G4 } else .{ .rows = if (@rem(m, 2) == 1) R4G2 else R2G8 },
         // Stock wins at M = 5, and at M = 1 on anything narrower than the MLP.
         else => if (m == 5 or (m == 1 and (dt == .bfloat16 or n < 16384)))
@@ -499,10 +513,25 @@ test "qmv2: no worse than stock quantized_matmul against f32 truth (bf16 + f16, 
 test "qmv2.planFor: measured generations get their geometry, everything else keeps legacy" {
     // M1 (g13): R4 G2 at every width.
     for (1..MAX_ROWS + 1) |m| try std.testing.expectEqual(Plan{ .rows = R4G2 }, planFor(13, false, .bfloat16, @intCast(m), 17408, 5120));
-    // Only M4 verifies 8 rows on the MMA lane.
+    // M3 (g15) and M4 (g16) verify 8 rows on the MMA lane.
+    try std.testing.expect(mmaVerifiesWide(15, false));
     try std.testing.expect(mmaVerifiesWide(16, false));
-    for ([_]u32{ 13, 14, 15, 17 }) |gen| try std.testing.expect(!mmaVerifiesWide(gen, false));
+    for ([_]u32{ 13, 14, 17 }) |gen| try std.testing.expect(!mmaVerifiesWide(gen, false));
+    try std.testing.expect(!mmaVerifiesWide(15, true));
     try std.testing.expect(!mmaVerifiesWide(16, true));
+    // M3 (g15): R4 G2 at one row, f16 R2 G4 at 2..3 rows, bf16 R2 G8 / R4 G2 / R4 G8 at 2..4 rows, stock at 5, MMA at 6..8, stock past 8.
+    try std.testing.expectEqual(Plan{ .rows = R4G2 }, planFor(15, false, .float16, 1, 17408, 5120));
+    try std.testing.expectEqual(Plan{ .rows = R4G2 }, planFor(15, false, .bfloat16, 1, 17408, 5120));
+    try std.testing.expectEqual(Plan{ .rows = R2G4 }, planFor(15, false, .float16, 2, 17408, 5120));
+    try std.testing.expectEqual(Plan{ .rows = R2G4 }, planFor(15, false, .float16, 3, 17408, 5120));
+    try std.testing.expectEqual(Plan.stock, planFor(15, false, .float16, 4, 17408, 5120));
+    try std.testing.expectEqual(Plan.stock, planFor(15, false, .float16, 5, 17408, 5120));
+    try std.testing.expectEqual(Plan{ .rows = R2G8 }, planFor(15, false, .bfloat16, 2, 17408, 5120));
+    try std.testing.expectEqual(Plan{ .rows = R4G2 }, planFor(15, false, .bfloat16, 3, 17408, 5120));
+    try std.testing.expectEqual(Plan{ .rows = R4G8 }, planFor(15, false, .bfloat16, 4, 17408, 5120));
+    try std.testing.expectEqual(Plan.stock, planFor(15, false, .bfloat16, 5, 17408, 5120));
+    for ([_]c_int{ 6, 8 }) |m| try std.testing.expectEqual(Plan{ .mma = MMA_G16 }, planFor(15, false, .bfloat16, m, 17408, 5120));
+    try std.testing.expectEqual(Plan.stock, planFor(15, false, .float16, MAX_ROWS + 1, 17408, 5120));
     // M4 (g16): R2 G4 at one row, R4 G2 odd, R2 G8 even, then the MMA kernel from 5 rows to 16.
     try std.testing.expectEqual(Plan{ .rows = R2G4 }, planFor(16, false, .float16, 1, 34816, 5120));
     try std.testing.expectEqual(Plan{ .rows = R4G2 }, planFor(16, false, .float16, 3, 17408, 5120));
@@ -519,9 +548,9 @@ test "qmv2.planFor: measured generations get their geometry, everything else kee
     try std.testing.expectEqual(Plan{ .rows = R4G8 }, planFor(17, false, .bfloat16, 2, 5120, 17408));
     try std.testing.expectEqual(Plan{ .rows = R2G8 }, planFor(17, false, .bfloat16, 2, 17408, 5120));
     // Narrow outputs (GDN a/b, k/v) go to stock on every measured generation.
-    for ([_]u32{ 13, 16, 17 }) |gen| try std.testing.expectEqual(Plan.stock, planFor(gen, false, .float16, 2, 1024, 5120));
-    // Unmeasured: M2/M3 and phones, at every width. Past the kernel's rows: stock.
-    for ([_]u32{ 0, 14, 15, 18 }) |gen| {
+    for ([_]u32{ 13, 15, 16, 17 }) |gen| try std.testing.expectEqual(Plan.stock, planFor(gen, false, .float16, 2, 1024, 5120));
+    // Unmeasured: M2 and phones, at every width. Past the kernel's rows: stock.
+    for ([_]u32{ 0, 14, 18 }) |gen| {
         try std.testing.expectEqual(Plan.legacy, planFor(gen, false, .float16, 2, 17408, 5120));
         try std.testing.expectEqual(Plan.legacy, planFor(gen, false, .float16, 2, 1024, 5120));
     }

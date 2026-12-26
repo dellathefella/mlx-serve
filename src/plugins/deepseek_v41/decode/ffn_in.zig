@@ -21,10 +21,12 @@ const hc: usize = 4;
 const mixes = (2 + hc) * hc;
 
 const A_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in.metal");
+const EXPAND_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in_expand.metal");
 const B_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in_post.metal");
 const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal");
 
 const A_INS = [_][*:0]const u8{ "oa", "w_q", "scales", "x", "spre", "spost", "scomb", "wo_bias" };
+const EXPAND_INS = [_][*:0]const u8{ "y", "x", "spre", "spost", "scomb" };
 /// `ctr`, `parts` and `scores` are launch 2's scratch: launch 1 zeroes the counters and writes neither of the others.
 const A_OUTS = [_][*:0]const u8{ "x1", "hv", "ctr", "parts", "logits" };
 const B_INS = [_][*:0]const u8{ "x1", "hv", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "ctr", "parts", "logits" };
@@ -32,18 +34,22 @@ const B_OUTS = [_][*:0]const u8{ "h2", "pre", "post", "comb", "idx", "wts" };
 
 pub const Kernels = struct {
     a: mlx.mlx_fast_metal_kernel,
+    expand: mlx.mlx_fast_metal_kernel,
     b: mlx.mlx_fast_metal_kernel,
 };
 
-/// Both launches' kernels, built once.
+/// All three kernels, built once.
 pub fn build() !Kernels {
     const a = try dsv41.buildKernel("dsv41_dec_ffn_in", &A_INS, &A_OUTS, A_SOURCE, HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(a);
-    return .{ .a = a, .b = try dsv41.buildKernel("dsv41_dec_ffn_in_post", &B_INS, &B_OUTS, B_SOURCE, "") };
+    const expand = try dsv41.buildKernel("dsv41_dec_ffn_in_expand", &EXPAND_INS, &A_OUTS, EXPAND_SOURCE, "");
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(expand);
+    return .{ .a = a, .expand = expand, .b = try dsv41.buildKernel("dsv41_dec_ffn_in_post", &B_INS, &B_OUTS, B_SOURCE, "") };
 }
 
 pub fn free(k: Kernels) void {
     _ = mlx.mlx_fast_metal_kernel_free(k.a);
+    _ = mlx.mlx_fast_metal_kernel_free(k.expand);
     _ = mlx.mlx_fast_metal_kernel_free(k.b);
 }
 
@@ -59,6 +65,12 @@ const a_nsg: usize = 8;
 const a_unroll: usize = 2;
 pub fn useNax(rows: usize) bool {
     return rows >= 3 and device.naxAvailable();
+}
+
+/// M3 and newer (`gen >= 15`) reduce the 40 mix slices directly in registers (`604 B` threadgroup memory vs `24.6 KB`),
+/// unlocking multi-threadgroup core occupancy without using any NAX ops.
+pub fn directMixB() bool {
+    return device.deviceGeneration().gen >= 15;
 }
 
 fn aCols(rows: usize, nax: bool) usize {
@@ -100,6 +112,11 @@ pub fn serves(p: Dims) bool {
     return servesA(p, useNax(p.rows)) and servesB(p);
 }
 
+/// Whether `launchPost` (`dec_ffn_in_expand` + `dec_ffn_in_post`) serves `p` after `tpSum` has already produced `y`.
+pub fn servesPost(p: Dims) bool {
+    return servesB(p);
+}
+
 fn slices(p: Dims) usize {
     return p.d / slice_cols;
 }
@@ -126,8 +143,17 @@ fn gridA(p: Dims, nax: bool) usize {
     return p.d / aCols(p.rows, nax) * 32;
 }
 
+fn gridExpand(p: Dims) usize {
+    const n = p.rows * (p.d / 4);
+    return (n + b_threads - 1) / b_threads * b_threads;
+}
+
 fn gridB(p: Dims) usize {
     return (slices(p) + routerTgs(p)) * b_threads;
+}
+
+fn expandTargs(p: Dims) [3]TArg {
+    return .{ .{ .name = "R", .v = p.rows }, .{ .name = "D", .v = p.d }, .{ .name = "HC", .v = hc } };
 }
 
 fn aTargs(p: Dims, nax: bool, q: Trunk) [9]TArg {
@@ -208,6 +234,18 @@ pub fn launchA(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, oa: A, x: A, 
     return .{ .x1 = a[0], .hv = a[1], .ctr = a[2], .parts = a[3], .logits = a[4] };
 }
 
+/// Post-tpSum expand + collapse for `p.rows` rows over `y` `[R, D]` and `x` `[R, 4, D]`, zeroing launch 2's counters.
+pub fn launchExpand(sc: *dsv41.Scope, ks: Kernels, p: Dims, y: A, x: A, sa: *const dsv41.Split) !AOut {
+    const a = try run(5, sc, ks.expand, &.{ y, x, sa.pre, sa.post, sa.comb }, .{
+        .{ .shape = &.{ ci(p.rows), hc, ci(p.d) }, .dt = act },
+        .{ .shape = &.{ ci(p.rows), ci(p.d) }, .dt = act },
+        .{ .shape = &.{16}, .dt = .uint32 },
+        .{ .shape = &.{ci(partsLen(p))}, .dt = .float32 },
+        .{ .shape = &.{ ci(p.rows), ci(p.e) }, .dt = .float32 },
+    }, gridExpand(p), b_threads, &expandTargs(p));
+    return .{ .x1 = a[0], .hv = a[1], .ctr = a[2], .parts = a[3], .logits = a[4] };
+}
+
 /// Launch 2: the FFN's 24 hc mixes and their split, the rms-normed collapse `h2`, the router's scores and each row's top K.
 /// `eps` is `[rms eps, hc eps]`, `scal` the routed scale.
 pub fn launchB(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, a: AOut, eps: A, scal: A) !BOut {
@@ -218,7 +256,7 @@ pub fn launchB(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, a: AOut, eps:
         .{ .shape = &.{ ci(p.rows), hc, hc }, .dt = .float32 },
         .{ .shape = &.{ ci(p.rows), ci(p.top_k) }, .dt = .uint32 },
         .{ .shape = &.{ ci(p.rows), ci(p.top_k) }, .dt = .float32 },
-    }, gridB(p), b_threads, &bTargs(p, device.naxAvailable()));
+    }, gridB(p), b_threads, &bTargs(p, directMixB()));
     return .{ .h2 = b[0], .sf = .{ .pre = b[1], .post = b[2], .comb = b[3] }, .idx = b[4], .wts = b[5] };
 }
 
@@ -229,6 +267,14 @@ pub fn launch(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, oa: A, x: A, s
         error.UnsupportedTrunk => return null,
         else => return err,
     };
+    const b = try launchB(sc, ks, p, w, a, eps, scal);
+    return .{ .x1 = a.x1, .h2 = b.h2, .sf = b.sf, .idx = b.idx, .wts = b.wts };
+}
+
+/// Post-tpSum hc expand, FFN norm and mixes, router and top K over already-projected `y` `[R, D]`; null where `servesPost` declines.
+pub fn launchPost(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, y: A, x: A, sa: *const dsv41.Split, eps: A, scal: A) !?Out {
+    if (!servesPost(p)) return null;
+    const a = try launchExpand(sc, ks, p, y, x, sa);
     const b = try launchB(sc, ks, p, w, a, eps, scal);
     return .{ .x1 = a.x1, .h2 = b.h2, .sf = b.sf, .idx = b.idx, .wts = b.wts };
 }
@@ -849,7 +895,7 @@ const launch_b = metal.Launch{
 const launch_b_nax = blk: {
     var l = launch_b;
     l.tg_bytes = 4 * decode.max_rows * (mixes + 1) + 4;
-    l.min_gen = 17;
+    l.min_gen = 15;
     l.offline = false;
     break :blk l;
 };
@@ -875,9 +921,9 @@ pub fn register(set: *kc.Set) !void {
     inline for (fixture.widths) |bits| inline for (fixture.groups) |gs| {
         try addA(set, .{ .bits = bits, .gs = gs }, std.fmt.comptimePrint("dsv41 dec ffn_in A affine {d}b g{d}", .{ bits, gs }));
     };
-    inline for (.{ false, true }) |nax| try kit.add(set, FfnB, if (nax) &launch_b_nax else &launch_b, .{ .nax = nax }, .{
-        .nax = nax,
-        .name = if (nax) "dsv41 dec ffn_in B (direct mix reduction)" else "dsv41 dec ffn_in B (mixes, split, norm, router)",
+    inline for (.{ false, true }) |direct| try kit.add(set, FfnB, if (direct) &launch_b_nax else &launch_b, .{ .nax = direct }, .{
+        .nax = false,
+        .name = if (direct) "dsv41 dec ffn_in B (direct mix reduction)" else "dsv41 dec ffn_in B (mixes, split, norm, router)",
         .accum = .f32,
         .depth = depthB,
         .ops = split_ops,
@@ -1245,7 +1291,8 @@ test "dsv41 dec ffn_in: the contract's launches write the shipped wrapper's byte
     const a = try launchA(&sc, ks, pa, wa, ca.args[0], ca.args[3], &sa);
     try std.testing.expect(try sameBytes(&ca.rig, a.x1, ca.rig.output(0)));
     try std.testing.expect(try sameBytes(&ca.rig, a.hv, ca.rig.output(1)));
-    var cb = kit.Case(FfnB).init(gpa, &launch_b, .{ .nax = nax });
+    const direct = directMixB();
+    var cb = kit.Case(FfnB).init(gpa, if (direct) &launch_b_nax else &launch_b, .{ .nax = direct });
     defer cb.deinit();
     try std.testing.expect(try cb.prepare(.{ .rows = 3, .n = 5120, .k = 384 }, .random, 9));
     try cb.run();
@@ -1255,6 +1302,52 @@ test "dsv41 dec ffn_in: the contract's launches write the shipped wrapper's byte
     const b = try launchB(&sc, ks, pb, wb, ab, cb.args[9], cb.args[8]);
     const got = [_]A{ b.h2, b.sf.pre, b.sf.post, b.sf.comb, b.idx, b.wts };
     for (got, 0..) |g, i| try std.testing.expect(try sameBytes(&cb.rig, g, cb.rig.output(i)));
+}
+
+test "dsv41 dec ffn_in: post-tpSum launchPost matches hcExpandPreNorm and route at R = 1..6, 384 experts" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const fx = try Fixture.init(gpa, .{ .ctx = 8 });
+    defer fx.deinit();
+    const ks = try build();
+    defer free(ks);
+    const w = try randomWeights(91);
+    defer freeWeights(w);
+    const ly = layerWith(fx.layer(21), w);
+    const m = fx.m;
+    const D = m.cfg.hidden_size;
+    for (1..decode.max_rows + 1) |rows| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const y = try fx.normal(&.{ ci(rows), ci(D) }, act, 0, 1);
+        defer _ = mlx.mlx_array_free(y);
+        const x = try fx.stream(rows);
+        defer _ = mlx.mlx_array_free(x);
+        const cpre = try fx.cpre(rows);
+        defer _ = mlx.mlx_array_free(cpre);
+        const sa = (try dsv41.hcStage(&sc, m, x, null, cpre, &ly.hc_attn, ly.attn_norm)).sp;
+        const pf = try dsv41.hcExpandPreNorm(&sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
+        const rt = try dsv41.route(&sc, m, &ly, pf.h, none);
+        const eps = try dsv41.hcEps(&sc, m);
+        const scal = mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32);
+        try sc.items.append(sc.a, scal);
+        const p: Dims = .{ .rows = rows, .d = D, .e = 384, .top_k = ly.top_k, .iters = m.cfg.dsv4_hc_sinkhorn_iters, .norm = m.cfg.moe_route_norm and ly.top_k > 1 };
+        const out = (try launchPost(&sc, ks, p, w, y, x, &sa, eps, scal)) orelse return error.Declined;
+        try dsv41.evalAll(&.{ pf.x1, pf.h, pf.sp.pre, pf.sp.post, pf.sp.comb, rt.idx, rt.wts, out.x1, out.h2, out.sf.pre, out.sf.post, out.sf.comb, out.idx, out.wts });
+        var rig = metal.Rig.init(gpa);
+        defer rig.deinit();
+        try std.testing.expect(try sameBytes(&rig, out.x1, pf.x1));
+        const chain_idx = try dsv41.hostF32(rt.idx);
+        defer gpa.free(chain_idx);
+        const new_idx = try dsv41.hostF32(out.idx);
+        defer gpa.free(new_idx);
+        var differ: usize = 0;
+        const K = p.top_k;
+        for (0..rows) |r| {
+            if (!std.mem.eql(f32, chain_idx[r * K ..][0..K], new_idx[r * K ..][0..K])) differ += 1;
+        }
+        try std.testing.expect(differ <= 1);
+    }
 }
 
 test "dsv41 dec ffn_in: vector and matrix dispatches pass kernel contract gates 1-4" {
@@ -1285,7 +1378,7 @@ const Bench = struct {
     sa0: dsv41.Split,
     eps: A,
     scal: A,
-    mode: enum { new, chain, launch_1 },
+    mode: enum { new, chain, launch_1, post_new, post_chain },
     prev: A = undefined,
     sa: dsv41.Split = undefined,
     sc: ?dsv41.Scope = null,
@@ -1297,17 +1390,17 @@ const Bench = struct {
         b.extra.deinit(b.gpa);
     }
 
-    /// The previous stream, read as the next step's attention output `[R, 8192]`.
-    fn attnOut(b: *Bench, sc: *dsv41.Scope) !A {
+    /// The previous stream, read as the next step's attention output `[R, cols]`.
+    fn attnOut(b: *Bench, sc: *dsv41.Scope, cols: usize) !A {
         const s = sc.s;
         var flat = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_reshape(&flat, b.prev, &[_]c_int{-1}, 1, s));
         try sc.items.append(sc.a, flat);
         var part = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice(&part, flat, &[_]c_int{0}, 1, &[_]c_int{ci(b.rows * 8192)}, 1, &[_]c_int{1}, 1, s));
+        try mlx.check(mlx.mlx_slice(&part, flat, &[_]c_int{0}, 1, &[_]c_int{ci(b.rows * cols)}, 1, &[_]c_int{1}, 1, s));
         try sc.items.append(sc.a, part);
         var oa = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&oa, part, &[_]c_int{ ci(b.rows), 8192 }, 2, s));
+        try mlx.check(mlx.mlx_reshape(&oa, part, &[_]c_int{ ci(b.rows), ci(cols) }, 2, s));
         try sc.items.append(sc.a, oa);
         return oa;
     }
@@ -1321,7 +1414,8 @@ const Bench = struct {
             b.sa = b.sa0;
         }
         const sc = &b.sc.?;
-        const oa = try b.attnOut(sc);
+        const cols: usize = if (b.mode == .post_new or b.mode == .post_chain) 5120 else 8192;
+        const oa = try b.attnOut(sc, cols);
         const set = b.sets[i % b.sets.len];
         const p: Dims = .{ .rows = b.rows };
         switch (b.mode) {
@@ -1341,6 +1435,22 @@ const Bench = struct {
                 const ly = &b.layers[i % b.layers.len];
                 const y = try ly.wo_b.apply(sc, oa);
                 const pf = try dsv41.hcExpandPreNorm(sc, b.m, b.prev, y, &b.sa, b.sa.pre, &ly.hc_ffn, ly.ffn_norm);
+                const rt = try dsv41.route(sc, b.m, ly, pf.h, none);
+                try b.extra.appendSlice(b.gpa, &.{ rt.idx, rt.wts });
+                b.prev = pf.x1;
+                b.sa = pf.sp;
+                return pf.sp.comb;
+            },
+            .post_new => {
+                const out = (try launchPost(sc, b.ks, p, set, oa, b.prev, &b.sa, b.eps, b.scal)).?;
+                try b.extra.appendSlice(b.gpa, &.{ out.idx, out.wts });
+                b.prev = out.x1;
+                b.sa = out.sf;
+                return out.sf.comb;
+            },
+            .post_chain => {
+                const ly = &b.layers[i % b.layers.len];
+                const pf = try dsv41.hcExpandPreNorm(sc, b.m, b.prev, oa, &b.sa, b.sa.pre, &ly.hc_ffn, ly.ffn_norm);
                 const rt = try dsv41.route(sc, b.m, ly, pf.h, none);
                 try b.extra.appendSlice(b.gpa, &.{ rt.idx, rt.wts });
                 b.prev = pf.x1;
@@ -1405,13 +1515,15 @@ test "dsv41 dec ffn_in: ubench, R = 1..6 against today's chain over 2.3 GB of di
         const cpre = try fx.cpre(rows);
         defer _ = mlx.mlx_array_free(cpre);
         const sa0 = (try dsv41.hcStage(&sc, fx.m, x, null, cpre, &fx.layer(21).hc_attn, fx.layer(21).attn_norm)).sp;
-        var us: [3]Timing = undefined;
-        for (&us, [_]@TypeOf(@as(Bench, undefined).mode){ .new, .chain, .launch_1 }) |*t, mode| {
+        var us: [5]Timing = undefined;
+        for (&us, [_]@TypeOf(@as(Bench, undefined).mode){ .new, .chain, .launch_1, .post_new, .post_chain }) |*t, mode| {
             var b = Bench{ .gpa = gpa, .rows = rows, .m = fx.m, .ks = ks, .sets = &sets, .layers = &layers, .x0 = x, .sa0 = sa0, .eps = eps, .scal = scal, .mode = mode };
             defer b.deinit();
             t.* = try b.us(nsets);
         }
         decode.report("ffn_in", rows, us[0].total, 49.2e6, us[1].total);
         std.debug.print("[dec-ubench] ffn_in R={d}: graph build {d:.1} us (chain {d:.1}); launch 1 alone {d:.1} us\n", .{ rows, us[0].build, us[1].build, us[2].total });
+        decode.report("ffn_in_post (tp)", rows, us[3].total, 5.91e6, us[4].total);
+        std.debug.print("[dec-ubench] ffn_in_post R={d}: graph build {d:.1} us (chain {d:.1})\n", .{ rows, us[3].build, us[4].build });
     }
 }
