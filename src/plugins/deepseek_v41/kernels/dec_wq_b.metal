@@ -202,6 +202,8 @@ if constexpr (UI > 0) {
     float acc[PI][R];
     if constexpr (IBITS != 0) {
       dsv41_wqb_affine<IBITS, IGS, R, PI>(w_i, (const device bfloat*)s_i, b_i, xs, lane, n_base, acc);
+    } else if constexpr (R <= 2) {
+      dsv41_wqb_stream_dots<R, PI>((const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, xs, lane, acc);
     } else {
       dsv41_wqb_w<PI> wi;
       dsv41_wqb_load<PI>(wi, (const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, lane);
@@ -240,24 +242,19 @@ if constexpr (UI > 0) {
   }
 }
 
-// wq_b: rope the last RD of each head; the next unit's rows are read while this one's are multiplied.
+// wq_b: rope the last RD of each head; drop double-buffered prefetch on non-NAX to cut live registers in half.
 const int i_q = int(tg) >= UI ? int(tg) : int(tg) + ((UI - int(tg) + int(G) - 1) / int(G)) * int(G);
 if (i_q < UI + UQ) {
-  dsv41_wqb_w<1> wq;
-  const int n_first = (i_q - UI) * RQ + int(sg) * 2;
-  if constexpr (BITS == 0) dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_first * 80, (const device uchar*)s_q + n_first * 40, lane);
   for (int i = i_q; i < UI + UQ; i += G) {
     const int n_base = (i - UI) * RQ + int(sg) * 2;
-    dsv41_wqb_w<1> nx;
-    const bool more = i + int(G) < UI + UQ;
-    if (BITS == 0 && more) {
-      const int n_next = n_base + int(G) * RQ;
-      dsv41_wqb_load<1>(nx, (const device uint4*)w_q + n_next * 80, (const device uchar*)s_q + n_next * 40, lane);
-    }
     float acc[1][R];
     if constexpr (BITS != 0) {
       dsv41_wqb_affine<BITS, GS, R, 1>(w_q, (const device bfloat*)s_q, b_q, xs, lane, n_base, acc);
+    } else if constexpr (R <= 2) {
+      dsv41_wqb_stream_dots<R, 1>((const device uint4*)w_q + n_base * 80, (const device uchar*)s_q + n_base * 40, xs, lane, acc);
     } else {
+      dsv41_wqb_w<1> wq;
+      dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_base * 80, (const device uchar*)s_q + n_base * 40, lane);
       dsv41_wqb_dots<R, 1>(wq, xs, lane, acc);
     }
     float vr = 0.0f;
@@ -274,6 +271,5 @@ if (i_q < UI + UQ) {
       vr = float(T(h == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
     }
     if (int(j) < R) q[int(j) * NQ + n_base + int(h)] = T(vr);
-    if (BITS == 0 && more) wq = nx;
   }
 }

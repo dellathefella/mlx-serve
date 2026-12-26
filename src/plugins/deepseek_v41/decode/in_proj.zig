@@ -251,7 +251,7 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     g.int("STRIPES", p.stripes());
     g.flag("NAX", p.nax);
     g.flag("FUSE", p.fuse);
-    g.flag("MIX_FIRST", !p.fuse and p.nc > 0);
+    g.flag("MIX_FIRST", !p.fuse);
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
     g.unread = @as(u8, if (p.fuse) 0 else 1) | @as(u8, if (p.nw == 0) 8 else 0) | @as(u8, if (p.nc == 0) 16 else 0);
