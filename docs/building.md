@@ -2,7 +2,7 @@
 
 # Building from source
 
-You only need this if you're hacking on mlx-serve. To just use it, grab [the app](https://github.com/ddalcu/mlx-serve/releases/latest) or `brew install mlx-serve`.
+You only need this if you're hacking on mlx-serve-ultra. To just use it, grab [the app](https://github.com/dellathefella/mlx-serve-ultra/releases/latest) or `brew install dellathefella/mlx-serve-ultra/mlx-serve`.
 
 ## Prerequisites
 
@@ -16,7 +16,7 @@ You only need this if you're hacking on mlx-serve. To just use it, grab [the app
 One script builds everything:
 
 ```bash
-git clone --recurse-submodules https://github.com/ddalcu/mlx-serve && cd mlx-serve
+git clone --recurse-submodules https://github.com/dellathefella/mlx-serve-ultra && cd mlx-serve-ultra
 brew bundle install --file=Brewfile
 ./app/build.sh
 open "app/MLX-Serve.app"

@@ -6,19 +6,19 @@ Run open models on your Mac: chat, coding agents, images, video, music, speech a
 
 > **M3 Ultra & Dual-Mac TB5 RDMA Fork (`mlx-serve-ultra`):** This repository (`dellathefella/mlx-serve-ultra`) carries dedicated Apple Gen 15 (`simdgroup_matrix`) Metal kernels, a 2-half overlapped `TP=2` Thunderbolt 5 RDMA prefill pipeline (**`1,640.2 tok/s` cold prefill = `98.4%` of physical GPU silicon ceiling**, **`88–100+ tok/s` lossless `DeepSeek-V4.1-Flash` decode**), and **zero-SSD chunked Valkey + TieredKV FP4 prefix caching** (`35K–48K+ tok/s` warm restores up to `1M` tokens). See **[docs/m3-ultra.md](docs/m3-ultra.md)** for architecture details, roofline benchmarks, and cluster setup.
 
-[![Release](https://img.shields.io/github/v/release/ddalcu/mlx-serve?style=flat-square&color=0071e3)](https://github.com/ddalcu/mlx-serve/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/ddalcu/mlx-serve/total?style=flat-square&color=30d158)](https://github.com/ddalcu/mlx-serve/releases)
-[![Stars](https://img.shields.io/github/stars/ddalcu/mlx-serve?style=flat-square&color=f7a41d)](https://github.com/ddalcu/mlx-serve/stargazers)
+[![Release](https://img.shields.io/github/v/release/dellathefella/mlx-serve-ultra?style=flat-square&color=0071e3)](https://github.com/dellathefella/mlx-serve-ultra/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/dellathefella/mlx-serve-ultra/total?style=flat-square&color=30d158)](https://github.com/dellathefella/mlx-serve-ultra/releases)
+[![Stars](https://img.shields.io/github/stars/dellathefella/mlx-serve-ultra?style=flat-square&color=f7a41d)](https://github.com/dellathefella/mlx-serve-ultra/stargazers)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**[Download for Mac](https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg)** · [Homebrew](#install) · [iPhone](https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518) · [Linux](#linux-and-windows) · [mlxserve.com](https://mlxserve.com/) · [简体中文](README.zh-CN.md)
+**[Download for Mac](https://github.com/dellathefella/mlx-serve-ultra/releases/latest/download/MLX-Serve.dmg)** · [Homebrew](#install) · [iPhone](https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518) · [Linux](#linux-and-windows) · [mlxserve.com](https://mlxserve.com/) · [简体中文](README.zh-CN.md)
 
 <p align="center">
   <a href="https://trendshift.io/repositories/43025"><img src="https://trendshift.io/api/badge/repositories/43025" alt="ddalcu%2Fmlx-serve | Trendshift" width="250" height="55"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ddalcu/mlx-serve/releases"><img src="https://img.shields.io/badge/Download-0071e3?style=for-the-badge&logo=apple&logoColor=white" alt="Download MLX-Serve"></a>
+  <a href="https://github.com/dellathefella/mlx-serve-ultra/releases"><img src="https://img.shields.io/badge/Download-0071e3?style=for-the-badge&logo=apple&logoColor=white" alt="Download MLX-Serve"></a>
   <a href="https://ko-fi.com/ddalcu"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Buy me a coffee on Ko-fi"></a>
   <a href="https://discord.gg/NJQrf3TaP"><img src="https://img.shields.io/badge/Join_our_Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join our Discord"></a>
   <a href="https://x.com/i/chat/group_join/g2108335256541741397/K38XS6aGRh"><img src="https://img.shields.io/badge/Join_our_X_chat-000000?style=for-the-badge&logo=x&logoColor=white" alt="Join our X chat"></a>
@@ -33,15 +33,14 @@ Run open models on your Mac: chat, coding agents, images, video, music, speech a
 
 ## Install
 
-**The app.** [Download MLX-Serve](https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg), drag it to Applications and open it. It needs macOS 26.2 or later on Apple Silicon, suggests a model that fits your Mac, and updates itself.
+**The app.** [Download MLX-Serve](https://github.com/dellathefella/mlx-serve-ultra/releases/latest/download/MLX-Serve.dmg), drag it to Applications and open it. It needs macOS 26.2 or later on Apple Silicon, suggests a model that fits your Mac, and updates itself from `dellathefella/mlx-serve-ultra` (`-ultra` release track).
 
 **Homebrew.**
 
 ```bash
-brew tap ddalcu/mlx-serve https://github.com/ddalcu/mlx-serve
-brew trust ddalcu/mlx-serve
-brew install --cask mlx-serve   # the app
-brew install mlx-serve          # or only the command-line server
+brew tap dellathefella/mlx-serve-ultra https://github.com/dellathefella/mlx-serve-ultra
+brew install --cask dellathefella/mlx-serve-ultra/mlx-serve   # the app
+brew install dellathefella/mlx-serve-ultra/mlx-serve          # or only the command-line server
 ```
 
 **The terminal**, if you know Ollama:
@@ -122,7 +121,7 @@ On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. E
 You need Xcode 26.2 or later and [Homebrew](https://brew.sh):
 
 ```bash
-git clone --recurse-submodules https://github.com/ddalcu/mlx-serve && cd mlx-serve
+git clone --recurse-submodules https://github.com/dellathefella/mlx-serve-ultra && cd mlx-serve-ultra
 ./app/build.sh
 ```
 
